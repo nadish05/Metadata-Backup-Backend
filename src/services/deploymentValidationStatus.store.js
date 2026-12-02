@@ -336,15 +336,21 @@ function buildStatusResponse(validationId) {
     }
 
     if (job.status === STATUS.COMPLETED) {
+        const body = {
+            success: true,
+            status: STATUS.COMPLETED,
+            validationId: job.validationId,
+            result: job.result,
+            boundDeployClaim: job.boundDeployClaim || null
+        };
+
+        if (job.result?.validatedSourceCommitSha) {
+            body.validatedSourceCommitSha = job.result.validatedSourceCommitSha;
+        }
+
         return {
             found: true,
-            body: {
-                success: true,
-                status: STATUS.COMPLETED,
-                validationId: job.validationId,
-                result: job.result,
-                boundDeployClaim: job.boundDeployClaim || null
-            }
+            body
         };
     }
 

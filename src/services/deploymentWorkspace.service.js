@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const util = require('util');
-const { exec } = require('child_process');
+const { exec, execFile } = require('child_process');
 
 const { METADATA_TYPE_RULES, isBundleMetadataType, getMetadataTypeRule } = require('../config/metadataTypes');
 const {
@@ -10,6 +10,7 @@ const {
 } = require('./deploymentReview/customObjectChildMetadataAnalyzer.service');
 
 const execAsync = util.promisify(exec);
+const execFileAsync = util.promisify(execFile);
 const mkdir = util.promisify(fs.mkdir);
 const copyFile = util.promisify(fs.copyFile);
 const writeFile = util.promisify(fs.writeFile);
@@ -116,6 +117,79 @@ async function listRepositoryFiles(repoPath) {
         .split('\n')
         .map((line) => line.trim().replace(/\\/g, '/'))
         .filter(Boolean);
+}
+
+async function gitRevParse(repoPath, ref) {
+    const { stdout } = await execFileAsync(
+        'git',
+        ['-C', repoPath, 'rev-parse', ref],
+        { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }
+    );
+
+    return String(stdout || '').trim().toLowerCase();
+}
+
+async function listRepositoryFilesAtCommit(repoPath, commitSha) {
+    const { stdout } = await execFileAsync(
+        'git',
+        ['-C', repoPath, 'ls-tree', '-r', '--name-only', commitSha],
+        { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 }
+    );
+
+    return String(stdout || '')
+        .split('\n')
+        .map((line) => line.trim().replace(/\\/g, '/'))
+        .filter(Boolean);
+}
+
+async function assertRemoteBranchHeadMatches(repoPath, sourceBranch, expectedSha) {
+    const normalizedBranch = String(sourceBranch || '').replace(/^origin\//, '');
+    const expected = String(expectedSha || '').trim().toLowerCase();
+    const remoteHead = await gitRevParse(repoPath, `refs/remotes/origin/${normalizedBranch}`);
+
+    if (remoteHead !== expected) {
+        const error = new Error(
+            `Remote source branch HEAD ${remoteHead} does not match required commit ${expected}.`
+        );
+        error.code = 'LWC_BINDING_STALE_SOURCE_COMMIT';
+        throw error;
+    }
+
+    return remoteHead;
+}
+
+async function assertCommitExists(repoPath, commitSha) {
+    try {
+        const { stdout } = await execFileAsync(
+            'git',
+            ['-C', repoPath, 'cat-file', '-t', commitSha],
+            { encoding: 'utf8', maxBuffer: 1024 * 1024 }
+        );
+
+        if (String(stdout || '').trim() !== 'commit') {
+            throw new Error('Requested sourceCommitSha is not a valid Git commit.');
+        }
+    } catch (error) {
+        if (error?.message?.includes('not a valid Git commit')) {
+            throw error;
+        }
+
+        throw new Error('Requested sourceCommitSha is not a valid Git commit.');
+    }
+}
+
+async function resolveImmutableSourceCommit(repoPath, sourceBranch, sourceCommitSha) {
+    const normalizedBranch = String(sourceBranch || '').replace(/^origin\//, '');
+
+    await execFileAsync('git', ['-C', repoPath, 'fetch', 'origin', normalizedBranch], {
+        maxBuffer: 8 * 1024 * 1024
+    }).catch(() => null);
+
+    await assertRemoteBranchHeadMatches(repoPath, sourceBranch, sourceCommitSha);
+    await assertCommitExists(repoPath, sourceCommitSha);
+    const resolved = await gitRevParse(repoPath, sourceCommitSha);
+
+    return resolved;
 }
 
 function getCompanionMetaXmlPath(filePath) {
@@ -592,11 +666,28 @@ async function ensureParentDirectory(targetPath) {
     await mkdir(path.dirname(targetPath), { recursive: true });
 }
 
+async function writeGitObjectToPath(repoPath, commitSha, relativeFilePath, destinationPath) {
+    const { stdout } = await execFileAsync(
+        'git',
+        ['-C', repoPath, 'show', `${commitSha}:${relativeFilePath}`],
+        {
+            encoding: 'buffer',
+            maxBuffer: 64 * 1024 * 1024
+        }
+    );
+
+    await ensureParentDirectory(destinationPath);
+    await writeFile(destinationPath, stdout);
+
+    return stdout.length;
+}
+
 async function copyRepositoryFile({
     repoPath,
     workspacePath,
     relativeFilePath,
-    workspaceStats
+    workspaceStats,
+    sourceCommitSha = null
 }) {
     const normalizedPath = relativeFilePath.replace(/\\/g, '/');
 
@@ -604,11 +695,29 @@ async function copyRepositoryFile({
         return true;
     }
 
-    const sourcePath = path.join(repoPath, ...normalizedPath.split('/'));
     const destinationPath = path.join(
         workspacePath,
         ...normalizedPath.split('/')
     );
+
+  if (sourceCommitSha) {
+        try {
+            const byteLength = await writeGitObjectToPath(
+                repoPath,
+                sourceCommitSha,
+                normalizedPath,
+                destinationPath
+            );
+            workspaceStats.copiedFilePaths.add(normalizedPath);
+            workspaceStats.copiedFiles += 1;
+            workspaceStats.totalBytes += byteLength;
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    const sourcePath = path.join(repoPath, ...normalizedPath.split('/'));
 
     if (!(await pathExists(sourcePath))) {
         return false;
@@ -632,7 +741,8 @@ async function copyMetadataItems({
     repoFiles,
     workspaceStats,
     missingFiles,
-    skipProfileRepositoryCopy = false
+    skipProfileRepositoryCopy = false,
+    sourceCommitSha = null
 }) {
     logSection('Copying Metadata');
 
@@ -676,7 +786,8 @@ async function copyMetadataItems({
                 repoPath,
                 workspacePath,
                 relativeFilePath: filePath,
-                workspaceStats
+                workspaceStats,
+                sourceCommitSha
             });
 
             if (copied) {
@@ -707,7 +818,8 @@ async function copyDependencyItems({
     workspacePath,
     repoFiles,
     workspaceStats,
-    missingFiles
+    missingFiles,
+    sourceCommitSha = null
 }) {
     logSection('Copying Dependencies');
 
@@ -753,7 +865,8 @@ async function copyDependencyItems({
                 repoPath,
                 workspacePath,
                 relativeFilePath: filePath,
-                workspaceStats
+                workspaceStats,
+                sourceCommitSha
             });
 
             if (copied) {
@@ -835,6 +948,7 @@ function buildWorkspaceResult({
     copiedFiles = 0,
     workspaceSize = '0 B',
     missingFiles = [],
+    validatedSourceCommitSha = null,
     status = 'BLOCKED'
 }) {
     return {
@@ -846,6 +960,7 @@ function buildWorkspaceResult({
         copiedFiles,
         workspaceSize,
         missingFiles: dedupeMissingFiles(missingFiles),
+        validatedSourceCommitSha,
         status
     };
 }
@@ -872,7 +987,8 @@ async function buildDeploymentWorkspace({
     repoUrl,
     sourceBranch,
     skipDependencyCopy = false,
-    skipProfileRepositoryCopy = false
+    skipProfileRepositoryCopy = false,
+    sourceCommitSha = null
 }) {
     logSection('Workspace Builder Started');
 
@@ -908,10 +1024,27 @@ async function buildDeploymentWorkspace({
     const metadata = generatedDeploymentPackage.metadata || [];
     const dependencies = generatedDeploymentPackage.dependencies || [];
 
+    let validatedSourceCommitSha = null;
+
     try {
         const repoPath = await prepareRepository(repoUrl);
-        await checkoutSourceBranch(repoPath, sourceBranch);
-        const repoFiles = await listRepositoryFiles(repoPath);
+
+        let repoFiles;
+
+        if (sourceCommitSha) {
+            validatedSourceCommitSha = await resolveImmutableSourceCommit(
+                repoPath,
+                sourceBranch,
+                String(sourceCommitSha).trim().toLowerCase()
+            );
+            repoFiles = await listRepositoryFilesAtCommit(
+                repoPath,
+                validatedSourceCommitSha
+            );
+        } else {
+            await checkoutSourceBranch(repoPath, sourceBranch);
+            repoFiles = await listRepositoryFiles(repoPath);
+        }
 
         await createWorkspace(workspacePath);
         workspaceCreated = true;
@@ -923,7 +1056,8 @@ async function buildDeploymentWorkspace({
             repoFiles,
             workspaceStats,
             missingFiles,
-            skipProfileRepositoryCopy
+            skipProfileRepositoryCopy,
+            sourceCommitSha: validatedSourceCommitSha
         });
 
         if (!skipDependencyCopy && dependencies.length) {
@@ -933,7 +1067,8 @@ async function buildDeploymentWorkspace({
                 workspacePath,
                 repoFiles,
                 workspaceStats,
-                missingFiles
+                missingFiles,
+                sourceCommitSha: validatedSourceCommitSha
             });
         }
 
@@ -961,6 +1096,7 @@ async function buildDeploymentWorkspace({
         copiedFiles: workspaceStats.copiedFiles,
         workspaceSize: formatWorkspaceSize(workspaceStats.totalBytes),
         missingFiles,
+        validatedSourceCommitSha,
         status:
             workspaceCreated &&
             packageXmlWritten &&
@@ -1009,6 +1145,11 @@ module.exports = {
     buildDeploymentWorkspace,
     createRepositoryFileReader,
     listDeploymentRepositoryRelativeFiles,
+    prepareRepository,
+    assertRemoteBranchHeadMatches,
+    assertCommitExists,
+    resolveImmutableSourceCommit,
+    listRepositoryFilesAtCommit,
     // Exported for focused CustomMetadata path-resolution tests.
     resolveCustomMetadataPath
 };

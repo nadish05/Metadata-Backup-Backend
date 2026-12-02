@@ -27,6 +27,15 @@ const deploymentPackageService = require('./deploymentPackage.service');
 const deploymentPackageProvenanceService = require('./deploymentPackageProvenance.service');
 const packageXmlService = require('./packageXml.service');
 const deploymentWorkspaceService = require('./deploymentWorkspace.service');
+const {
+    BINDING_ERROR,
+    DeploymentLwcBindingError,
+    buildBindingBlockedEnvelope,
+    prepareLwcValidationBindingGate,
+    attachBindingCredentials,
+    assertDeployBindingStillValid,
+    buildCompletedValidationBindingRecord
+} = require('./deploymentLwcValidationBinding.service');
 const profileWorkspaceCanonicalContentService = require('./profileWorkspaceCanonicalContent.service');
 const profileUserPermissionSanitizationService = require('./profileUserPermissionSanitization.service');
 const profilePermissionSanitizationDiagnosticLog = require('./profilePermissionSanitizationDiagnosticLog.service');
@@ -160,6 +169,30 @@ function resolveDeploymentMode(deploymentPackage) {
     }
 
     return 'VALIDATE';
+}
+
+function buildLwcBindingBlockedResponse(connectivityResult, error) {
+    return {
+        ...connectivityResult,
+        ...buildBindingBlockedEnvelope(error),
+        success: false,
+        deploymentReadiness: {
+            canDeploy: false,
+            overallStatus: 'BLOCKED',
+            reason: error.message,
+            summary: {
+                destinationConnectivity:
+                    connectivityResult?.deploymentValidation?.status ||
+                    'BLOCKED',
+                metadataValidation: 'SKIPPED',
+                dependencyValidation: 'SKIPPED'
+            }
+        },
+        checkOnlyDeployment:
+            deploymentCheckOnlyGateService.buildCheckOnlyNotExecutedResult(
+                error.message
+            )
+    };
 }
 
 /**
@@ -1864,6 +1897,34 @@ async function validateDeployment({
     // Validation consumer (metadata validation, discovery, package, etc.).
     deploymentPackage =
         prepareDeploymentPackageForValidation(deploymentPackage);
+
+    let lwcBindingGate = { active: false, context: null };
+
+    try {
+        lwcBindingGate = await prepareLwcValidationBindingGate({
+            deploymentPackage,
+            deploymentMode: resolveDeploymentMode(deploymentPackage),
+            refreshToken,
+            instanceUrl,
+            orgId,
+            profileOnlyMinimalPackage:
+                deploymentPackage.profileOnlyMinimalPackage === true
+        });
+
+        if (lwcBindingGate.active) {
+            attachBindingCredentials(lwcBindingGate.context, {
+                refreshToken,
+                instanceUrl,
+                orgId
+            });
+        }
+    } catch (error) {
+        if (error instanceof DeploymentLwcBindingError) {
+            return buildLwcBindingBlockedResponse(connectivityResult, error);
+        }
+
+        throw error;
+    }
 
     if (deploymentPackage.profileOnlyMinimalPackage === true) {
         const explicitPrimarySelectedMetadata =
@@ -3571,8 +3632,26 @@ async function validateDeployment({
                 generatedManifest,
                 repoUrl: deploymentPackage.repoUrl,
                 sourceBranch:
-                    deploymentPackage.sourceBranch || deploymentPackage.branch
+                    deploymentPackage.sourceBranch || deploymentPackage.branch,
+                sourceCommitSha: lwcBindingGate.active
+                    ? lwcBindingGate.context.authoritativeSourceCommitSha
+                    : null
             });
+    }
+
+    if (
+        lwcBindingGate.active &&
+        generatedWorkspace?.validatedSourceCommitSha &&
+        generatedWorkspace.validatedSourceCommitSha !==
+            lwcBindingGate.context.authoritativeSourceCommitSha
+    ) {
+        return buildLwcBindingBlockedResponse(
+            connectivityResult,
+            new DeploymentLwcBindingError(
+                BINDING_ERROR.WORKSPACE_COMMIT_MISMATCH,
+                'Workspace was not built from the authoritative immutable source commit.'
+            )
+        );
     }
 
     runHistorySafely(() =>
@@ -3665,8 +3744,41 @@ async function validateDeployment({
                 canDeploy: deploymentReadiness?.canDeploy
             })
         ) {
-            const snapshotGate =
-                await destinationSnapshotCaptureService.runDeployAfterOptionalSnapshot(
+            let lwcDeployBindingBlocked = false;
+
+            if (lwcBindingGate.active && deploymentMode === 'DEPLOY') {
+                try {
+                    const repoPath = await deploymentWorkspaceService.prepareRepository(
+                        deploymentPackage.repoUrl
+                    );
+
+                    await assertDeployBindingStillValid({
+                        context: lwcBindingGate.context,
+                        deploymentPackage,
+                        repoPath,
+                        refreshToken,
+                        instanceUrl,
+                        orgId,
+                        generatedDeploymentPackage
+                    });
+                } catch (error) {
+                    if (error instanceof DeploymentLwcBindingError) {
+                        deploymentExecution = {
+                            success: false,
+                            message: error.message,
+                            lwcBindingCode: error.code,
+                            blocked: true
+                        };
+                        lwcDeployBindingBlocked = true;
+                    } else {
+                        throw error;
+                    }
+                }
+            }
+
+            const snapshotGate = lwcDeployBindingBlocked
+                ? { deploymentExecution, snapshot: null }
+                : await destinationSnapshotCaptureService.runDeployAfterOptionalSnapshot(
                     {
                         shouldDeploy: true,
                         captureArgs: {
@@ -4196,6 +4308,30 @@ async function validateDeployment({
         } catch (error) {
             console.error('BOUND DEPLOY ARTIFACT ERROR');
             console.error(error);
+        }
+    }
+
+    if (lwcBindingGate.active) {
+        const workspaceForBinding =
+            finalResponse.generatedWorkspace || generatedWorkspace;
+        const validatedSourceCommitSha =
+            workspaceForBinding?.validatedSourceCommitSha || null;
+        const lwcValidationBinding = buildCompletedValidationBindingRecord({
+            validationId,
+            context: lwcBindingGate.context,
+            orgId,
+            generatedDeploymentPackage:
+                finalResponse.generatedDeploymentPackage ||
+                generatedDeploymentPackage,
+            validatedSourceCommitSha,
+            checkOnlyDeployment: finalResponse.checkOnlyDeployment,
+            deploymentReadiness: finalResponse.deploymentReadiness,
+            deploymentExecution: finalResponse.deploymentExecution
+        });
+
+        if (lwcValidationBinding) {
+            finalResponse.lwcValidationBinding = lwcValidationBinding;
+            finalResponse.validatedSourceCommitSha = validatedSourceCommitSha;
         }
     }
 
