@@ -74,6 +74,9 @@ const {
     validateContentRequest,
     buildSelectedFileContentPreview
 } = require('./lwcMergeFileContentPreview.service');
+const {
+    isEligibleForHistoricalContentInspection
+} = require('./lwcMergeHistoricalInspection.util');
 
 function cloneSealedArtifactsMap(map) {
     const cloned = new Map();
@@ -846,17 +849,22 @@ async function getLwcMergeSession(lwcMergeSessionId, body = {}) {
         contentRequest.relativePath
     );
 
+    const historicalInspection = isEligibleForHistoricalContentInspection(session);
     let fileContentPreview;
 
     await withLwcMergeRepository(session.repoUrl, async ({ repoPath }) => {
-        await assertBranchPinsMatchSession(repoPath, session);
+        if (!historicalInspection) {
+            await assertBranchPinsMatchSession(repoPath, session);
+        }
+
         fileContentPreview = await buildSelectedFileContentPreview({
             session,
             bundle,
             relativePath: contentRequest.relativePath,
             filePreview: file,
             inventoryFile,
-            repoPath
+            repoPath,
+            historicalInspection
         });
     });
 

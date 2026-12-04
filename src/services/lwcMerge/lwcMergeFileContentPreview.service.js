@@ -10,6 +10,11 @@ const { loadRefContent } = require('./lwcMergeFile.service');
 const { RESOLUTION_STATUS } = require('./lwcMergeFile.service');
 const { LwcMergeSessionError, LWC_MERGE_ERROR } = require('./lwcMergeSession.errors');
 const { isPathInsideBundleDirectory } = require('./lwcMergeInventory.service');
+const {
+    INSPECTION_SCOPE,
+    resolveContentInspectionScope,
+    findManifestFileEntry
+} = require('./lwcMergeHistoricalInspection.util');
 
 const CONTENT_AVAILABILITY = Object.freeze({
     PRESENT: 'PRESENT',
@@ -214,6 +219,112 @@ function buildProposedSide(file, proposedBytes) {
     return branchSideFromBuffer(proposedBytes, snapshot);
 }
 
+function resolveAuthoritativeProposedBytes({
+    session,
+    bundle,
+    relativePath,
+    filePreview,
+    historicalInspection
+}) {
+    if (!historicalInspection) {
+        return bundle.proposedByteStore instanceof Map
+            ? bundle.proposedByteStore.get(relativePath) || null
+            : null;
+    }
+
+    const manifestFile = findManifestFileEntry(
+        session,
+        bundle.bundleIdentity,
+        relativePath
+    );
+
+    if (!manifestFile) {
+        throw new LwcMergeSessionError(
+            LWC_MERGE_ERROR.INVALID_MANIFEST,
+            'Sealed manifest has no entry for requested file.',
+            { relativePath, bundleId: bundle.bundleIdentity }
+        );
+    }
+
+    if (manifestFile.deleted) {
+        return null;
+    }
+
+    if (!manifestFile.artifactId) {
+        throw new LwcMergeSessionError(
+            LWC_MERGE_ERROR.INVALID_MANIFEST,
+            'Sealed manifest file is missing artifact identity.',
+            { relativePath }
+        );
+    }
+
+    const store = session.sealedArtifacts;
+
+    if (!store?.has(manifestFile.artifactId)) {
+        throw new LwcMergeSessionError(
+            LWC_MERGE_ERROR.ARTIFACT_NOT_FOUND,
+            'Sealed artifact bytes are not available for historical inspection.',
+            { artifactId: manifestFile.artifactId, relativePath }
+        );
+    }
+
+    const proposedBytes = Buffer.from(store.get(manifestFile.artifactId));
+    const actualSha = sha256Buffer(proposedBytes);
+
+    if (
+        manifestFile.finalArtifactSha256 &&
+        actualSha.toLowerCase() !==
+            String(manifestFile.finalArtifactSha256).toLowerCase()
+    ) {
+        throw new LwcMergeSessionError(
+            LWC_MERGE_ERROR.INVALID_MANIFEST,
+            'Sealed artifact bytes do not match manifest hash.',
+            { relativePath, artifactId: manifestFile.artifactId }
+        );
+    }
+
+    if (
+        Number.isFinite(manifestFile.finalArtifactByteLength) &&
+        proposedBytes.length !== manifestFile.finalArtifactByteLength
+    ) {
+        throw new LwcMergeSessionError(
+            LWC_MERGE_ERROR.INVALID_MANIFEST,
+            'Sealed artifact bytes do not match manifest byte length.',
+            { relativePath, artifactId: manifestFile.artifactId }
+        );
+    }
+
+    if (bundle.proposedByteStore instanceof Map) {
+        const retained = bundle.proposedByteStore.get(relativePath);
+
+        if (retained) {
+            const retainedSha = sha256Buffer(retained);
+
+            if (retainedSha.toLowerCase() !== actualSha.toLowerCase()) {
+                throw new LwcMergeSessionError(
+                    LWC_MERGE_ERROR.INVALID_MANIFEST,
+                    'Retained proposed bytes do not match sealed artifact evidence.',
+                    { relativePath }
+                );
+            }
+        }
+    }
+
+    if (filePreview.result?.sha256) {
+        const previewSha = String(filePreview.result.sha256).toLowerCase();
+
+        if (previewSha !== actualSha.toLowerCase()) {
+            throw new LwcMergeSessionError(
+                LWC_MERGE_ERROR.INVALID_MANIFEST,
+                'Sealed artifact does not match preview file result hash.',
+                { relativePath }
+            );
+        }
+    }
+
+    return proposedBytes;
+}
+
 function enforcePreviewObjectBudget(previewObject) {
     const serialized = JSON.stringify(previewObject);
 
@@ -232,7 +343,8 @@ async function buildSelectedFileContentPreview({
     relativePath,
     filePreview,
     inventoryFile,
-    repoPath
+    repoPath,
+    historicalInspection = false
 }) {
     if (
         !isPathInsideBundleDirectory(
@@ -278,15 +390,23 @@ async function buildSelectedFileContentPreview({
         );
     }
 
-    const proposedBytes =
-        bundle.proposedByteStore instanceof Map
-            ? bundle.proposedByteStore.get(relativePath) || null
-            : null;
+    const proposedBytes = resolveAuthoritativeProposedBytes({
+        session,
+        bundle,
+        relativePath,
+        filePreview,
+        historicalInspection
+    });
+
+    const inspectionScope = historicalInspection
+        ? INSPECTION_SCOPE.HISTORICAL
+        : resolveContentInspectionScope(session);
 
     const preview = {
         bundleId: bundle.bundleIdentity,
         relativePath,
         revision: session.revision,
+        inspectionScope,
         fileType: filePreview.fileType,
         changeClassification: filePreview.changeClassification,
         resolutionStatus: filePreview.resolutionStatus,
@@ -303,9 +423,11 @@ async function buildSelectedFileContentPreview({
 
 module.exports = {
     CONTENT_AVAILABILITY,
+    INSPECTION_SCOPE,
     MAX_PREVIEW_TEXT_BYTES_PER_SIDE,
     MAX_PREVIEW_OBJECT_BYTES,
     validateContentRequest,
     buildSelectedFileContentPreview,
-    branchSideFromBuffer
+    branchSideFromBuffer,
+    resolveAuthoritativeProposedBytes
 };
