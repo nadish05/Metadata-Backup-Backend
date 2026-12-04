@@ -1,5 +1,13 @@
 'use strict';
 
+const {
+    MAX_PREVIEW_OBJECT_BYTES
+} = require('./lwcMergeFileContentPreview.service');
+const { LwcMergeSessionError, LWC_MERGE_ERROR } = require('./lwcMergeSession.errors');
+
+/** Salesforce-oriented cap for full POST/GET read responses that include contentRequest. */
+const MAX_CONTENT_READ_HTTP_ENVELOPE_BYTES = 2 * 1024 * 1024;
+
 function sanitizeFileForPublic(file) {
     const copy = { ...file };
     delete copy.proposedBytes;
@@ -7,7 +15,86 @@ function sanitizeFileForPublic(file) {
     return copy;
 }
 
-function sanitizeBundleForPublic(bundle) {
+function shrinkMethodMergePreviewForContentRead(preview, { focusFile = false } = {}) {
+    if (!preview || typeof preview !== 'object') {
+        return preview;
+    }
+
+    if (!focusFile) {
+        return {
+            metadataName: preview.metadataName,
+            relativePath: preview.relativePath,
+            baseAbsent: preview.baseAbsent,
+            baseAvailability: preview.baseAvailability,
+            unresolvedDeclarationCount: preview.unresolvedDeclarationCount,
+            fullyResolved: preview.fullyResolved,
+            composedSha256: preview.composedSha256,
+            composedByteLength: preview.composedByteLength,
+            structuralVerification: preview.structuralVerification,
+            encodingPolicy: preview.encodingPolicy,
+            declarations: [],
+            contentProjection: 'METHOD_SUMMARY_ONLY'
+        };
+    }
+
+    const declarations = (preview.declarations || []).map((entry) => ({
+        declarationId: entry.declarationId,
+        name: entry.name,
+        kind: entry.kind,
+        status: entry.status,
+        selectedSide: entry.selectedSide,
+        selectedText: entry.selectedText,
+        included: entry.included,
+        isClassHeader: entry.isClassHeader,
+        isGap: entry.isGap,
+        decorators: entry.decorators,
+        baseText: entry.baseText,
+        sourceText:
+            entry.status === 'CONFLICT' || entry.status === 'RESOLVED'
+                ? entry.sourceText
+                : null,
+        destText:
+            entry.status === 'CONFLICT' || entry.status === 'RESOLVED'
+                ? entry.destText
+                : null
+    }));
+
+    return {
+        metadataName: preview.metadataName,
+        relativePath: preview.relativePath,
+        baseAbsent: preview.baseAbsent,
+        baseAvailability: preview.baseAvailability,
+        unresolvedDeclarationCount: preview.unresolvedDeclarationCount,
+        deletionPendingCount: preview.deletionPendingCount,
+        orderingConflicts: preview.orderingConflicts,
+        parseFailures: preview.parseFailures,
+        composedContent: preview.composedContent,
+        composedSha256: preview.composedSha256,
+        composedByteLength: preview.composedByteLength,
+        fullyResolved: preview.fullyResolved,
+        structuralVerification: preview.structuralVerification,
+        declarations,
+        encodingPolicy: preview.encodingPolicy,
+        contentProjection: 'METHOD_DETAIL_WITHOUT_TEMPLATE_BLOBS'
+    };
+}
+
+function sanitizeFileForContentRead(file, focusRelativePath) {
+    const copy = sanitizeFileForPublic(file);
+
+    if (copy.methodMergePreview) {
+        copy.methodMergePreview = shrinkMethodMergePreviewForContentRead(
+            copy.methodMergePreview,
+            { focusFile: file.relativePath === focusRelativePath }
+        );
+    }
+
+    return copy;
+}
+
+function sanitizeBundleForPublic(bundle, options = {}) {
+    const focusRelativePath = options.contentReadFocusPath || null;
+
     return {
         bundleIdentity: bundle.bundleIdentity,
         metadataName: bundle.metadataName,
@@ -17,7 +104,11 @@ function sanitizeBundleForPublic(bundle) {
         preview: bundle.preview
             ? {
                   ...bundle.preview,
-                  files: (bundle.preview.files || []).map(sanitizeFileForPublic)
+                  files: (bundle.preview.files || []).map((file) =>
+                      focusRelativePath
+                          ? sanitizeFileForContentRead(file, focusRelativePath)
+                          : sanitizeFileForPublic(file)
+                  )
               }
             : null,
         scopeApprovals: [...(bundle.scopeApprovals || [])],
@@ -47,7 +138,12 @@ function sanitizePublicationForPublic(publication) {
 }
 
 function toPublicLwcMergeSession(session, extras = {}) {
-    return {
+    const boundedContentRead = extras.boundedContentRead === true;
+    const contentReadFocusPath = boundedContentRead
+        ? extras.contentReadFocusPath || null
+        : null;
+
+    const payload = {
         success: true,
         lwcMergeSessionId: session.lwcMergeSessionId,
         schemaVersion: session.schemaVersion,
@@ -63,16 +159,53 @@ function toPublicLwcMergeSession(session, extras = {}) {
         createdAt: session.createdAt,
         updatedAt: session.updatedAt,
         sealedAt: session.sealedAt,
-        bundles: (session.bundles || []).map(sanitizeBundleForPublic),
+        bundles: (session.bundles || []).map((bundle) =>
+            sanitizeBundleForPublic(bundle, { contentReadFocusPath })
+        ),
         readiness: extras.readiness || null,
         manifest: extras.includeManifest ? session.manifest : undefined,
         publication: sanitizePublicationForPublic(session.publication),
         expiresAt: extras.expiresAt || null
     };
+
+    if (boundedContentRead) {
+        payload.sessionEnvelopeProjection = 'CONTENT_READ_BOUNDED';
+    }
+
+    if (boundedContentRead) {
+        enforceContentReadEnvelopeBudget(payload, extras.fileContentPreview || null);
+    }
+
+    return payload;
+}
+
+function enforceContentReadEnvelopeBudget(payload, fileContentPreview) {
+    const assembled = fileContentPreview
+        ? { ...payload, fileContentPreview }
+        : payload;
+    const serialized = JSON.stringify(assembled);
+    const byteLength = Buffer.byteLength(serialized, 'utf8');
+
+    if (byteLength > MAX_CONTENT_READ_HTTP_ENVELOPE_BYTES) {
+        throw new LwcMergeSessionError(
+            LWC_MERGE_ERROR.SESSION_LIMIT_EXCEEDED,
+            'Content read response exceeds HTTP envelope budget.',
+            {
+                byteLength,
+                maxContentReadHttpEnvelopeBytes: MAX_CONTENT_READ_HTTP_ENVELOPE_BYTES,
+                maxPreviewObjectBytes: MAX_PREVIEW_OBJECT_BYTES
+            }
+        );
+    }
+
+    return byteLength;
 }
 
 module.exports = {
+    MAX_CONTENT_READ_HTTP_ENVELOPE_BYTES,
     toPublicLwcMergeSession,
     sanitizeFileForPublic,
-    sanitizeBundleForPublic
+    sanitizeBundleForPublic,
+    sanitizeFileForContentRead,
+    enforceContentReadEnvelopeBudget
 };

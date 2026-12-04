@@ -675,6 +675,68 @@ async function mergeLwcFile({
                 break;
             }
 
+            if (
+                isMainJs &&
+                sourceLoaded.exists &&
+                destinationLoaded.exists &&
+                !baseLoaded.exists &&
+                isTextMergeCandidate(
+                    fileInventory,
+                    baseLoaded,
+                    sourceLoaded,
+                    destinationLoaded
+                )
+            ) {
+                baseResult.requiresMethodMerge = true;
+
+                const methodMergePreview = buildLwcJavaScriptMethodPreview({
+                    sourceContent: sourceLoaded.buffer,
+                    destinationContent: destinationLoaded.buffer,
+                    metadataName,
+                    relativePath: bundleRelativePath,
+                    baseAbsent: true
+                });
+
+                if (
+                    methodMergePreview.parseFailures?.length > 0 ||
+                    (methodMergePreview.orderingConflicts?.length || 0) > 0
+                ) {
+                    assignConflict(
+                        RESOLUTION_STATUS.UNRESOLVED_CONFLICT,
+                        RESOLUTION_STRATEGY.MANUAL_REQUIRED,
+                        createConflict(
+                            CONFLICT_KIND.BOTH_ADDED_DIFFERENTLY,
+                            'Both branches added different content at the same path.',
+                            contentRefs
+                        )
+                    );
+                    break;
+                }
+
+                baseResult.methodMergePreview = methodMergePreview;
+
+                if (!methodMergePreview.fullyResolved) {
+                    assignConflict(
+                        RESOLUTION_STATUS.METHOD_MERGE_REQUIRED,
+                        RESOLUTION_STRATEGY.MANUAL_REQUIRED,
+                        createConflict(
+                            CONFLICT_KIND.METHOD_MERGE_REQUIRED,
+                            'Main component JavaScript requires method-level declaration resolution.',
+                            contentRefs
+                        )
+                    );
+                    break;
+                }
+
+                assignResolved(
+                    Buffer.from(methodMergePreview.composedContent, 'utf8'),
+                    sourceLoaded.mode || destinationLoaded.mode || '100644',
+                    RESOLUTION_STRATEGY.JAVASCRIPT_METHOD_MERGE
+                );
+                baseResult.requiresMethodMerge = false;
+                break;
+            }
+
             assignConflict(
                 RESOLUTION_STATUS.UNRESOLVED_CONFLICT,
                 RESOLUTION_STRATEGY.MANUAL_REQUIRED,

@@ -86,7 +86,9 @@ function buildDeclarationOrderMap(analysis) {
 }
 
 function assignOrderRanks(declarations, baseAnalysis, sourceAnalysis, destinationAnalysis) {
-    const baseOrder = buildDeclarationOrderMap(baseAnalysis);
+    const baseOrder = baseAnalysis
+        ? buildDeclarationOrderMap(baseAnalysis)
+        : new Map();
     const sourceOrder = buildDeclarationOrderMap(sourceAnalysis);
     const destinationOrder = buildDeclarationOrderMap(destinationAnalysis);
 
@@ -517,28 +519,79 @@ function safeAnalyze(content, filePath, metadataName) {
     });
 }
 
+function normalizeStructuralClassHeader(text) {
+    return String(text || '').replace(/\s+/g, ' ').trim();
+}
+
+function assertLwcStructuralCompatibilityWithoutBase(
+    sourceAnalysis,
+    destinationAnalysis
+) {
+    if (sourceAnalysis.metadataName !== destinationAnalysis.metadataName) {
+        throw new LwcMergeJavaScriptMethodError(
+            JS_METHOD_ERROR.COMPOSE_FAILED,
+            'Default exported class names do not match between source and destination.',
+            {
+                sourceClass: sourceAnalysis.metadataName,
+                destinationClass: destinationAnalysis.metadataName
+            }
+        );
+    }
+
+    const sourceHeader = sourceAnalysis.declarations.find((item) => item.isClassHeader);
+    const destHeader = destinationAnalysis.declarations.find((item) => item.isClassHeader);
+
+    if (!sourceHeader || !destHeader) {
+        throw new LwcMergeJavaScriptMethodError(
+            JS_METHOD_ERROR.COMPOSE_FAILED,
+            'Source and destination must both expose a default exported class header.'
+        );
+    }
+
+    if (
+        normalizeStructuralClassHeader(sourceHeader.text) !==
+        normalizeStructuralClassHeader(destHeader.text)
+    ) {
+        throw new LwcMergeJavaScriptMethodError(
+            JS_METHOD_ERROR.COMPOSE_FAILED,
+            'Class header structure differs between source and destination without base evidence.'
+        );
+    }
+}
+
 function buildLwcJavaScriptMethodPreview({
     baseContent,
     sourceContent,
     destinationContent,
     metadataName,
-    relativePath
+    relativePath,
+    baseAbsent = false
 }) {
-    const baseText = normalizeUtf8Content(baseContent);
+    const baseAbsentMode = baseAbsent === true;
+    const baseText = baseAbsentMode
+        ? null
+        : normalizeUtf8Content(baseContent);
     const sourceText = normalizeUtf8Content(sourceContent);
     const destinationText = normalizeUtf8Content(destinationContent);
     const filePath = relativePath || `${metadataName || 'component'}.js`;
 
-    let baseAnalysis;
+    let baseAnalysis = null;
     let sourceAnalysis;
     let destinationAnalysis;
     const parseFailures = [];
 
-    for (const [side, content] of [
-        ['base', baseText],
-        ['source', sourceText],
-        ['destination', destinationText]
-    ]) {
+    const parseTargets = baseAbsentMode
+        ? [
+              ['source', sourceText],
+              ['destination', destinationText]
+          ]
+        : [
+              ['base', baseText],
+              ['source', sourceText],
+              ['destination', destinationText]
+          ];
+
+    for (const [side, content] of parseTargets) {
         try {
             if (side === 'base') {
                 baseAnalysis = safeAnalyze(content, filePath, metadataName);
@@ -563,6 +616,8 @@ function buildLwcJavaScriptMethodPreview({
         return {
             metadataName,
             relativePath: filePath,
+            baseAbsent: baseAbsentMode,
+            baseAvailability: baseAbsentMode ? 'ABSENT' : 'CONTENT_UNAVAILABLE',
             declarations: [],
             unresolvedDeclarationCount: 1,
             parseFailures,
@@ -577,7 +632,45 @@ function buildLwcJavaScriptMethodPreview({
         };
     }
 
-    const baseMap = buildDeclarationLookup(baseAnalysis);
+    if (baseAbsentMode) {
+        try {
+            assertLwcStructuralCompatibilityWithoutBase(
+                sourceAnalysis,
+                destinationAnalysis
+            );
+        } catch (error) {
+            return {
+                metadataName: sourceAnalysis.metadataName || metadataName,
+                relativePath: filePath,
+                baseAbsent: true,
+                baseAvailability: 'ABSENT',
+                declarations: [],
+                unresolvedDeclarationCount: 1,
+                parseFailures: [
+                    {
+                        side: 'structural',
+                        code:
+                            error instanceof LwcMergeJavaScriptMethodError
+                                ? error.code
+                                : JS_METHOD_ERROR.COMPOSE_FAILED,
+                        message: error.message
+                    }
+                ],
+                composedContent: null,
+                composedSha256: null,
+                composedByteLength: null,
+                fullyResolved: false,
+                structuralVerification: {
+                    verified: false,
+                    reason: error.message
+                }
+            };
+        }
+    }
+
+    const baseMap = baseAnalysis
+        ? buildDeclarationLookup(baseAnalysis)
+        : new Map();
     const sourceMap = buildDeclarationLookup(sourceAnalysis);
     const destMap = buildDeclarationLookup(destinationAnalysis);
     const declarationIds = collectDeclarationIds(baseMap, sourceMap, destMap);
@@ -593,7 +686,7 @@ function buildLwcJavaScriptMethodPreview({
 
     assignOrderRanks(
         declarations,
-        baseAnalysis,
+        baseAnalysis || null,
         sourceAnalysis,
         destinationAnalysis
     );
@@ -668,6 +761,12 @@ function buildLwcJavaScriptMethodPreview({
     return {
         metadataName: sourceAnalysis.metadataName || metadataName,
         relativePath: filePath,
+        baseAbsent: baseAbsentMode,
+        baseAvailability: baseAbsentMode
+            ? 'ABSENT'
+            : baseAnalysis
+              ? 'PRESENT'
+              : 'ABSENT',
         declarations,
         unresolvedDeclarationCount,
         deletionPendingCount,
@@ -681,7 +780,7 @@ function buildLwcJavaScriptMethodPreview({
         fullyResolved:
             !structuralBlockers && structuralVerification.verified === true,
         structuralVerification,
-        baseTemplateText: baseText,
+        baseTemplateText: baseAbsentMode ? null : baseText,
         sourceTemplateText: sourceText,
         destinationTemplateText: destinationText,
         encodingPolicy:
@@ -1017,6 +1116,7 @@ function applyJavaScriptDeclarationResolutions(preview, resolutions = []) {
 
 module.exports = {
     buildLwcJavaScriptMethodPreview,
+    assertLwcStructuralCompatibilityWithoutBase,
     applyJavaScriptDeclarationResolutions,
     composeJavaScriptFromDeclarations,
     verifyComposedJavaScript,

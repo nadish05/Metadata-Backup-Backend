@@ -70,6 +70,10 @@ const {
     assertSessionRetainedWithinLimit
 } = require('./lwcMergeSessionLimits.util');
 const { sha256Buffer } = require('./lwcMergeInventory.service');
+const {
+    validateContentRequest,
+    buildSelectedFileContentPreview
+} = require('./lwcMergeFileContentPreview.service');
 
 function cloneSealedArtifactsMap(map) {
     const cloned = new Map();
@@ -557,6 +561,12 @@ async function resolveLwcMergeSession(lwcMergeSessionId, body = {}) {
             } else {
                 bundle.proposedByteStore.delete(file.relativePath);
             }
+
+            if (bundle.declarationResolutionLogByPath) {
+                delete bundle.declarationResolutionLogByPath[file.relativePath];
+            }
+
+            delete file.declarationResolutionLog;
         }
 
         const declarationChoicesByFile = new Map();
@@ -807,15 +817,83 @@ async function getLwcMergeSession(lwcMergeSessionId, body = {}) {
         lwcMergeSessionId,
         body
     );
-    const readiness = session.previewIdentity
-        ? computeSessionReadiness(session.bundles, session.previewIdentity)
+    if (!body.contentRequest) {
+        const readiness = session.previewIdentity
+            ? computeSessionReadiness(session.bundles, session.previewIdentity)
+            : null;
+
+        return toPublicLwcMergeSession(session, {
+            readiness,
+            includeManifest: session.status === SESSION_STATUS.SEALED,
+            expiresAt: new Date(computeSessionExpiryMs(session)).toISOString()
+        });
+    }
+
+    const contentRequest = validateContentRequest(body.contentRequest);
+    assertExpectedRevision(session, contentRequest.expectedRevision);
+    const revisionBeforeRead = session.revision;
+
+    if (!session.bundles?.length || !session.bundles[0]?.preview) {
+        throw new LwcMergeSessionError(
+            LWC_MERGE_ERROR.INVALID_REQUEST,
+            'Preview must be built before retrieving file content.'
+        );
+    }
+
+    const bundle = findBundle(session, contentRequest.bundleId);
+    const { file, inventoryFile } = findBundleFile(
+        bundle,
+        contentRequest.relativePath
+    );
+
+    let fileContentPreview;
+
+    await withLwcMergeRepository(session.repoUrl, async ({ repoPath }) => {
+        await assertBranchPinsMatchSession(repoPath, session);
+        fileContentPreview = await buildSelectedFileContentPreview({
+            session,
+            bundle,
+            relativePath: contentRequest.relativePath,
+            filePreview: file,
+            inventoryFile,
+            repoPath
+        });
+    });
+
+    const sessionAfter = getSession(lwcMergeSessionId);
+
+    if (
+        !sessionAfter ||
+        sessionAfter.revision !== revisionBeforeRead ||
+        sessionAfter.revision !== contentRequest.expectedRevision
+    ) {
+        throw new LwcMergeSessionError(
+            LWC_MERGE_ERROR.STALE_REVISION,
+            'Session changed during content inspection.',
+            {
+                expectedRevision: contentRequest.expectedRevision,
+                currentRevision: sessionAfter?.revision
+            }
+        );
+    }
+
+    const readiness = sessionAfter.previewIdentity
+        ? computeSessionReadiness(sessionAfter.bundles, sessionAfter.previewIdentity)
         : null;
 
-    return toPublicLwcMergeSession(session, {
+    const boundedSession = toPublicLwcMergeSession(sessionAfter, {
         readiness,
-        includeManifest: session.status === SESSION_STATUS.SEALED,
-        expiresAt: new Date(computeSessionExpiryMs(session)).toISOString()
+        includeManifest: sessionAfter.status === SESSION_STATUS.SEALED,
+        expiresAt: new Date(computeSessionExpiryMs(sessionAfter)).toISOString(),
+        boundedContentRead: true,
+        contentReadFocusPath: contentRequest.relativePath,
+        fileContentPreview
     });
+
+    return {
+        ...boundedSession,
+        fileContentPreview
+    };
 }
 
 async function getLwcMergeManifest(lwcMergeSessionId, body = {}) {

@@ -321,6 +321,79 @@ async function main() {
 
                 setResolveOrgIdentityForTests(async ({ requestedOrgId }) => requestedOrgId);
             });
+
+            const previewed = await previewLwcMergeSession(created.lwcMergeSessionId, {
+                ...authBody(),
+                expectedRevision: created.revision
+            });
+
+            await runTest('POST read without contentRequest returns standard envelope', async () => {
+                const response = await requestJson(
+                    'POST',
+                    `/api/merge/lwc/sessions/${created.lwcMergeSessionId}/read`,
+                    authBody()
+                );
+
+                assert.strictEqual(response.status, 200);
+                assert.strictEqual(response.body.revision, previewed.revision);
+                assert.strictEqual(response.body.fileContentPreview, undefined);
+                assert.strictEqual(response.body.sessionEnvelopeProjection, undefined);
+            });
+
+            await runTest('POST read with contentRequest returns fileContentPreview', async () => {
+                const response = await requestJson(
+                    'POST',
+                    `/api/merge/lwc/sessions/${created.lwcMergeSessionId}/read`,
+                    {
+                        ...authBody(),
+                        contentRequest: {
+                            bundleId: `${COMPONENT}::${BUNDLE_ROOT}`,
+                            relativePath: `${BUNDLE_ROOT}/customerDashboard.js-meta.xml`,
+                            expectedRevision: previewed.revision
+                        }
+                    }
+                );
+
+                assert.strictEqual(response.status, 200);
+                assert.ok(response.body.fileContentPreview);
+                assert.strictEqual(
+                    response.body.fileContentPreview.revision,
+                    previewed.revision
+                );
+                assert.strictEqual(
+                    response.body.sessionEnvelopeProjection,
+                    'CONTENT_READ_BOUNDED'
+                );
+            });
+
+            await runTest('POST read rejects wrong comparison id', async () => {
+                const response = await requestJson(
+                    'POST',
+                    `/api/merge/lwc/sessions/${created.lwcMergeSessionId}/read`,
+                    authBody({ comparisonId: 'wrong-comparison' })
+                );
+
+                assert.strictEqual(response.status, 409);
+                assert.strictEqual(response.body.code, 'LWC_CORRELATION_MISMATCH');
+            });
+
+            await runTest('POST read rejects unknown inventory path', async () => {
+                const response = await requestJson(
+                    'POST',
+                    `/api/merge/lwc/sessions/${created.lwcMergeSessionId}/read`,
+                    {
+                        ...authBody(),
+                        contentRequest: {
+                            bundleId: `${COMPONENT}::${BUNDLE_ROOT}`,
+                            relativePath: `${BUNDLE_ROOT}/missing.js`,
+                            expectedRevision: previewed.revision
+                        }
+                    }
+                );
+
+                assert.strictEqual(response.status, 404);
+                assert.strictEqual(response.body.code, 'LWC_UNKNOWN_FILE');
+            });
         } finally {
             await repo.cleanup();
             resetLwcMergeRepositoryAccessForTests();
