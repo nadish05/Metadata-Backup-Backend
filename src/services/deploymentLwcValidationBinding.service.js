@@ -892,6 +892,7 @@ module.exports = {
     isCompleteLwcBindingRequest,
     hasPartialLwcBindingFields,
     verifyAuthoritativePublicationBinding,
+    assertPublicationEvidenceEligible,
     loadSuccessfulValidationBinding,
     prepareLwcValidationBindingGate,
     assertImmutableSourceCommitAtRepo,

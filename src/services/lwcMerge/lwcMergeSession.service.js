@@ -77,6 +77,47 @@ const {
 const {
     isEligibleForHistoricalContentInspection
 } = require('./lwcMergeHistoricalInspection.util');
+const {
+    extractOptionalSalesforceIntentId,
+    registerSalesforceIntentAssociation
+} = require('../merge/mergeSalesforceIntent.util');
+const {
+    buildLwcPublicationRecovery,
+    performLwcReadOnlyVerification,
+    persistLwcVerificationSnapshot
+} = require('./lwcMergePublicationRecovery.service');
+
+function parseLwcSalesforceIntentId(body = {}) {
+    return extractOptionalSalesforceIntentId(body, (message) =>
+        new LwcMergeSessionError(LWC_MERGE_ERROR.INVALID_SALESFORCE_INTENT_ID, message)
+    );
+}
+
+function resolveSalesforceIntentIndex(session, intentId, backendOperationId) {
+    if (!intentId) {
+        return session.salesforceIntentIndex || {};
+    }
+
+    const result = registerSalesforceIntentAssociation(
+        session.salesforceIntentIndex || {},
+        intentId,
+        backendOperationId
+    );
+
+    if (result.conflict) {
+        throw new LwcMergeSessionError(
+            LWC_MERGE_ERROR.SALESFORCE_INTENT_CONFLICT,
+            'salesforceIntentId is already associated with a different backend operation.',
+            {
+                salesforceIntentId: intentId,
+                existingBackendOperationId: result.existingBackendOperationId,
+                requestedBackendOperationId: result.requestedBackendOperationId
+            }
+        );
+    }
+
+    return result.index;
+}
 
 function cloneSealedArtifactsMap(map) {
     const cloned = new Map();
@@ -815,6 +856,51 @@ function findManifestArtifactEntry(session, artifactId) {
     return null;
 }
 
+async function decorateLwcSessionReadResponse(lwcMergeSessionId, session, body, payload) {
+    const expiresAt = new Date(computeSessionExpiryMs(session)).toISOString();
+    const response = {
+        ...payload,
+        publicationRecovery: buildLwcPublicationRecovery(session, {
+            sessionExpiresAt: expiresAt,
+            verifiedOwnerOrgId: session.ownerVerifiedOrgId || null
+        })
+    };
+
+    if (body.recoveryVerification?.requested === true) {
+        const verification = await performLwcReadOnlyVerification(
+            session,
+            body.recoveryVerification
+        );
+
+        response.recoveryVerificationResult =
+            verification.recoveryVerificationResult;
+
+        if (
+            body.recoveryVerification.persistSnapshot === true &&
+            verification.verifiedPublicationPreview
+        ) {
+            const updated = persistLwcVerificationSnapshot(
+                lwcMergeSessionId,
+                session,
+                body.recoveryVerification.expectedRevision,
+                verification.verifiedPublicationPreview
+            );
+
+            response.revision = updated.revision;
+            response.publicationRecovery = buildLwcPublicationRecovery(updated, {
+                sessionExpiresAt: new Date(computeSessionExpiryMs(updated)).toISOString(),
+                verifiedOwnerOrgId: updated.ownerVerifiedOrgId || null
+            });
+            response.recoveryVerificationResult = {
+                ...response.recoveryVerificationResult,
+                sessionSnapshotUpdated: true
+            };
+        }
+    }
+
+    return response;
+}
+
 async function getLwcMergeSession(lwcMergeSessionId, body = {}) {
     const session = await requireAuthorizedReadableSession(
         lwcMergeSessionId,
@@ -825,11 +911,18 @@ async function getLwcMergeSession(lwcMergeSessionId, body = {}) {
             ? computeSessionReadiness(session.bundles, session.previewIdentity)
             : null;
 
-        return toPublicLwcMergeSession(session, {
+        const payload = toPublicLwcMergeSession(session, {
             readiness,
             includeManifest: session.status === SESSION_STATUS.SEALED,
             expiresAt: new Date(computeSessionExpiryMs(session)).toISOString()
         });
+
+        return decorateLwcSessionReadResponse(
+            lwcMergeSessionId,
+            session,
+            body,
+            payload
+        );
     }
 
     const contentRequest = validateContentRequest(body.contentRequest);
@@ -898,10 +991,10 @@ async function getLwcMergeSession(lwcMergeSessionId, body = {}) {
         fileContentPreview
     });
 
-    return {
+    return decorateLwcSessionReadResponse(lwcMergeSessionId, sessionAfter, body, {
         ...boundedSession,
         fileContentPreview
-    };
+    });
 }
 
 async function getLwcMergeManifest(lwcMergeSessionId, body = {}) {
@@ -963,6 +1056,14 @@ function buildPublicationRecord(session, publishResult) {
             session.publication?.publishOperationId ||
             publishResult.attemptEvidence?.operationId ||
             null,
+        publishSalesforceIntentId:
+            session.publication?.publishSalesforceIntentId || null,
+        revertSalesforceIntentId:
+            session.publication?.revertSalesforceIntentId || null,
+        publishOperationAttempt:
+            session.publication?.publishOperationAttempt || null,
+        revertOperationAttempt:
+            session.publication?.revertOperationAttempt || null,
         remotePathDrift: [...(publishResult.remotePathDrift || [])],
         destinationPinDrift: publishResult.destinationPinDrift
             ? { ...publishResult.destinationPinDrift }
@@ -1044,13 +1145,24 @@ async function publishLwcMergeSession(lwcMergeSessionId, body = {}) {
 
         return withGitMutationCoordination(session, async () => {
             const publishOperationId = generateOperationId('lwc_pub_op');
+            const salesforceIntentId = parseLwcSalesforceIntentId(body);
+            const salesforceIntentIndex = resolveSalesforceIntentIndex(
+                session,
+                salesforceIntentId,
+                publishOperationId
+            );
+            const publishOperationAttempt =
+                (session.publication?.publishOperationAttempt || 0) + 1;
 
             updateSession(lwcMergeSessionId, {
+                salesforceIntentIndex,
                 publication: defensiveCopyPublication({
                     ...(session.publication || {}),
                     publishState: LWC_PUBLISH_STATE.PUBLISHING,
                     publishInProgress: true,
-                    publishOperationId
+                    publishOperationId,
+                    publishSalesforceIntentId: salesforceIntentId,
+                    publishOperationAttempt
                 })
             });
 
@@ -1161,12 +1273,23 @@ async function revertLwcMergePublication(lwcMergeSessionId, body = {}) {
 
         return withGitMutationCoordination(session, async () => {
             const revertOperationId = generateOperationId('lwc_rev_op');
+            const salesforceIntentId = parseLwcSalesforceIntentId(body);
+            const salesforceIntentIndex = resolveSalesforceIntentIndex(
+                session,
+                salesforceIntentId,
+                revertOperationId
+            );
+            const revertOperationAttempt =
+                (session.publication?.revertOperationAttempt || 0) + 1;
 
             updateSession(lwcMergeSessionId, {
+                salesforceIntentIndex,
                 publication: defensiveCopyPublication({
                     ...(session.publication || {}),
                     revertState: LWC_REVERT_STATE.REVERTING,
-                    revertOperationId
+                    revertOperationId,
+                    revertSalesforceIntentId: salesforceIntentId,
+                    revertOperationAttempt
                 })
             });
 

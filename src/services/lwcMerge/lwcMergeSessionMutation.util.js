@@ -28,6 +28,10 @@ function releaseSessionMutationGuard(lwcMergeSessionId) {
     mutationGuards.delete(String(lwcMergeSessionId || '').trim());
 }
 
+function isSessionMutationGuardActive(lwcMergeSessionId) {
+    return mutationGuards.get(String(lwcMergeSessionId || '').trim()) === true;
+}
+
 async function withSessionMutationGuard(lwcMergeSessionId, callback) {
     acquireSessionMutationGuard(lwcMergeSessionId);
 
@@ -80,6 +84,7 @@ module.exports = {
     withSessionMutationGuard,
     acquireSessionMutationGuard,
     releaseSessionMutationGuard,
+    isSessionMutationGuardActive,
     cloneBundlesForMutation,
     cloneBundleState,
     clearAllBundleApprovals,

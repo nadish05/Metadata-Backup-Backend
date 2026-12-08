@@ -46,7 +46,12 @@ function mapMergeError(error) {
             REVERT_HISTORY_DIVERGED: 409,
             REVERT_PUSH_REJECTED: 409,
             REVERT_PUSH_UNCONFIRMED: 409,
-            REVERT_IN_PROGRESS: 409
+            REVERT_IN_PROGRESS: 409,
+            RECOVERY_IDENTITY_MISMATCH: 409,
+            RECOVERY_OPERATION_NOT_FOUND: 404,
+            RECOVERY_VERIFICATION_NOT_ELIGIBLE: 409,
+            SALESFORCE_INTENT_CONFLICT: 409,
+            INVALID_SALESFORCE_INTENT_ID: 400
         };
 
         return {
@@ -148,6 +153,19 @@ exports.sealMergeSession = async (req, res) => {
 exports.getMergeSession = async (req, res) => {
     try {
         const result = mergeSessionService.getMergeSession(req.params.id);
+        return res.json(result);
+    } catch (error) {
+        const mapped = mapMergeError(error);
+        return res.status(mapped.httpStatus).json(mapped.body);
+    }
+};
+
+exports.readMergeSession = async (req, res) => {
+    try {
+        const result = await mergeSessionService.readAuthorizedMergeSession(
+            req.params.sessionId || req.params.id,
+            req.body || {}
+        );
         return res.json(result);
     } catch (error) {
         const mapped = mapMergeError(error);

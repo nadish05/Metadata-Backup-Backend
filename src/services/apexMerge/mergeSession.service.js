@@ -41,6 +41,84 @@ const {
     assertPublishNotAlreadyCompleted,
     REVERT_STATE
 } = require('./apexMergeRevertPublish.service');
+const {
+    extractOptionalSalesforceIntentId,
+    registerSalesforceIntentAssociation
+} = require('../merge/mergeSalesforceIntent.util');
+const {
+    assertAuthorizedApexSessionAccess,
+    verifyAuthenticatedOwner
+} = require('./apexMergeAuth.util');
+const {
+    appendApexOperation,
+    generateApexOperationId,
+    buildApexPublicationRecovery,
+    performApexReadOnlyVerification
+} = require('./apexMergePublicationRecovery.service');
+const crypto = require('crypto');
+
+function parseApexSalesforceIntentId(body = {}) {
+    return extractOptionalSalesforceIntentId(body, (message) =>
+        new ApexMergeError(MERGE_ERROR.INVALID_SALESFORCE_INTENT_ID, message)
+    );
+}
+
+function resolveApexSalesforceIntentIndex(session, intentId, backendOperationId) {
+    if (!intentId) {
+        return session.salesforceIntentIndex || {};
+    }
+
+    const result = registerSalesforceIntentAssociation(
+        session.salesforceIntentIndex || {},
+        intentId,
+        backendOperationId
+    );
+
+    if (result.conflict) {
+        throw new ApexMergeError(
+            MERGE_ERROR.SALESFORCE_INTENT_CONFLICT,
+            'salesforceIntentId is already associated with a different backend operation.',
+            {
+                salesforceIntentId: intentId,
+                existingBackendOperationId: result.existingBackendOperationId,
+                requestedBackendOperationId: result.requestedBackendOperationId
+            }
+        );
+    }
+
+    return result.index;
+}
+
+function sha256Utf8(content) {
+    return crypto
+        .createHash('sha256')
+        .update(String(content ?? ''), 'utf8')
+        .digest('hex');
+}
+
+function collectClsSha256ForMetadataNames(session, metadataNames = []) {
+    const map = {};
+
+    for (const name of metadataNames) {
+        const unit = (session.classes || []).find(
+            (entry) => entry.metadataName === name
+        );
+
+        if (unit?.artifacts?.cls?.content != null) {
+            map[name] = sha256Utf8(unit.artifacts.cls.content);
+        }
+    }
+
+    return map;
+}
+
+function updateApexOperation(session, backendOperationId, patch) {
+    const operations = (session.publishOperations || []).map((entry) =>
+        entry.backendOperationId === backendOperationId ? { ...entry, ...patch } : entry
+    );
+
+    return operations;
+}
 
 function assertCorrelation(session, { comparisonId, deploymentPlanId }) {
     if (comparisonId && session.comparisonId !== comparisonId) {
@@ -343,9 +421,17 @@ async function createMergeSession(body = {}) {
         );
     });
 
+    let ownerVerifiedOrgId = null;
+
+    if (body.refreshToken && body.instanceUrl && body.orgId) {
+        const verified = await verifyAuthenticatedOwner(body);
+        ownerVerifiedOrgId = verified.verifiedOwnerOrgId;
+    }
+
     const session = createSessionRecord({
         comparisonId,
         deploymentPlanId,
+        ownerVerifiedOrgId,
         repoUrl,
         sourceBranch,
         destinationBranch,
@@ -668,10 +754,60 @@ async function publishMergeSession(mergeSessionId, body = {}) {
 
     assertPublishNotAlreadyCompleted(session, metadataNames);
 
-    const publishResult = await publishMethodMergeSession(
+    const backendOperationId = generateApexOperationId('apex_pub_op');
+    const salesforceIntentId = parseApexSalesforceIntentId(body);
+    const salesforceIntentIndex = resolveApexSalesforceIntentIndex(
         session,
-        metadataNames
+        salesforceIntentId,
+        backendOperationId
     );
+    const publishOperationAttempt =
+        (session.publishOperations || []).filter(
+            (entry) => entry.operationType === 'PUBLISH'
+        ).length + 1;
+    const operationRecord = {
+        backendOperationId,
+        salesforceIntentId,
+        operationType: 'PUBLISH',
+        operationAttempt: publishOperationAttempt,
+        metadataNames: [...metadataNames],
+        state: 'IN_PROGRESS',
+        sourceHeadShaAtStart:
+            session.inputMergePins?.sourceHeadSha ||
+            session.gitPins?.sourceHeadSha ||
+            null,
+        clsSha256ByClass: collectClsSha256ForMetadataNames(session, metadataNames),
+        startedAt: new Date().toISOString(),
+        completedAt: null,
+        publishedCommitSha: null,
+        observedRemoteHeadSha: null
+    };
+
+    let working = updateSession(mergeSessionId, {
+        salesforceIntentIndex,
+        publishOperations: appendApexOperation(session, operationRecord)
+    });
+
+    let publishResult;
+
+    try {
+        publishResult = await publishMethodMergeSession(working, metadataNames);
+    } catch (error) {
+        const failedOperations = updateApexOperation(working, backendOperationId, {
+            state: 'FAILED',
+            completedAt: new Date().toISOString()
+        });
+
+        updateSession(mergeSessionId, { publishOperations: failedOperations });
+        throw error;
+    }
+
+    const completedOperations = updateApexOperation(working, backendOperationId, {
+        state: 'CONFIRMED',
+        completedAt: new Date().toISOString(),
+        publishedCommitSha: publishResult.publishedCommitSha,
+        observedRemoteHeadSha: publishResult.publishedCommitSha
+    });
 
     const updated = updateSession(mergeSessionId, {
         publish: {
@@ -679,7 +815,8 @@ async function publishMergeSession(mergeSessionId, body = {}) {
             publishedCommitSha: publishResult.publishedCommitSha,
             publishedAt: publishResult.publishedAt,
             publishedClasses: publishResult.publishedClasses
-        }
+        },
+        publishOperations: completedOperations
     });
 
     const inputMergePins =
@@ -692,7 +829,9 @@ async function publishMergeSession(mergeSessionId, body = {}) {
         publishedCommitSha: publishResult.publishedCommitSha,
         publishedAt: publishResult.publishedAt,
         publishedClasses: publishResult.publishedClasses,
-        inputMergePins
+        inputMergePins,
+        publishOperationId: backendOperationId,
+        salesforceIntentId
     };
 }
 
@@ -728,21 +867,72 @@ async function revertPublishedMerge(mergeSessionId, body = {}) {
 
     requireRevertEligibleSession(mergeSessionId, body);
 
-    updateSession(mergeSessionId, { revertInProgress: true });
+    session = getSession(mergeSessionId);
+    const backendOperationId = generateApexOperationId('apex_rev_op');
+    const salesforceIntentId = parseApexSalesforceIntentId(body);
+    const salesforceIntentIndex = resolveApexSalesforceIntentIndex(
+        session,
+        salesforceIntentId,
+        backendOperationId
+    );
+    const metadataNames = (session.publish?.publishedClasses || []).map(
+        (entry) => entry.metadataName
+    );
+    const operationRecord = {
+        backendOperationId,
+        salesforceIntentId,
+        operationType: 'REVERT',
+        operationAttempt:
+            (session.publishOperations || []).filter(
+                (entry) => entry.operationType === 'REVERT'
+            ).length + 1,
+        metadataNames,
+        state: 'IN_PROGRESS',
+        sourceHeadShaAtStart:
+            session.inputMergePins?.sourceHeadSha ||
+            session.gitPins?.sourceHeadSha ||
+            null,
+        clsSha256ByClass: collectClsSha256ForMetadataNames(session, metadataNames),
+        startedAt: new Date().toISOString(),
+        completedAt: null,
+        publishedCommitSha: null,
+        observedRemoteHeadSha: null
+    };
+
+    let working = updateSession(mergeSessionId, {
+        revertInProgress: true,
+        salesforceIntentIndex,
+        publishOperations: appendApexOperation(session, operationRecord)
+    });
 
     let revertResult;
 
     try {
-        session = getSession(mergeSessionId);
-        revertResult = await revertMethodMergeSession(session);
+        revertResult = await revertMethodMergeSession(working);
     } catch (error) {
-        updateSession(mergeSessionId, { revertInProgress: false });
+        const failedOperations = updateApexOperation(working, backendOperationId, {
+            state: 'UNCERTAIN',
+            completedAt: new Date().toISOString()
+        });
+
+        updateSession(mergeSessionId, {
+            revertInProgress: false,
+            publishOperations: failedOperations
+        });
         throw error;
     }
+
+    const completedOperations = updateApexOperation(working, backendOperationId, {
+        state: 'CONFIRMED',
+        completedAt: new Date().toISOString(),
+        publishedCommitSha: revertResult.revertCommitSha ?? null,
+        observedRemoteHeadSha: revertResult.revertCommitSha ?? null
+    });
 
     const updated = updateSession(mergeSessionId, {
         status: SESSION_STATUS.REVERTED,
         revertInProgress: false,
+        publishOperations: completedOperations,
         revert: {
             revertState: revertResult.revertState,
             revertCommitSha: revertResult.revertCommitSha ?? null,
@@ -758,7 +948,9 @@ async function revertPublishedMerge(mergeSessionId, body = {}) {
         revertState: updated.revert.revertState,
         revertCommitSha: updated.revert.revertCommitSha,
         revertedAt: updated.revert.revertedAt,
-        revertedClasses: updated.revert.revertedClasses
+        revertedClasses: updated.revert.revertedClasses,
+        revertOperationId: backendOperationId,
+        salesforceIntentId
     };
 }
 
@@ -778,6 +970,56 @@ function sealMergeSession(mergeSessionId, body = {}) {
         status: sealed.status,
         apexMergeManifest: manifest
     };
+}
+
+async function readAuthorizedMergeSession(mergeSessionId, body = {}) {
+    const session = getSession(mergeSessionId);
+
+    if (!session) {
+        throw new ApexMergeError(
+            MERGE_ERROR.SESSION_NOT_FOUND,
+            'Merge session was not found or has expired.'
+        );
+    }
+
+    if (!session.ownerVerifiedOrgId) {
+        throw new ApexMergeError(
+            MERGE_ERROR.ARTIFACT_HANDOFF_NOT_AUTHORIZED,
+            'Session owner binding is required for authorized recovery read.'
+        );
+    }
+
+    const verified = await assertAuthorizedApexSessionAccess(session, body);
+
+    const response = {
+        success: true,
+        mergeSessionId: session.mergeSessionId,
+        status: session.status,
+        comparisonId: session.comparisonId,
+        deploymentPlanId: session.deploymentPlanId,
+        gitPins: session.gitPins,
+        inputMergePins: session.inputMergePins || resolveInputMergePins(session),
+        publish: session.publish || null,
+        revert: session.revert || null,
+        sealedAt: session.sealedAt,
+        classes: (session.classes || []).map((unit) => ({
+            metadataName: unit.metadataName,
+            filePath: unit.filePath,
+            conflictState: unit.conflictState
+        })),
+        apexMergeManifest: session.manifest || null,
+        publicationRecovery: buildApexPublicationRecovery(session, {
+            verifiedOwnerOrgId: verified.verifiedOwnerOrgId
+        })
+    };
+
+    if (body.recoveryVerification?.requested === true) {
+        response.recoveryVerificationResult = (
+            await performApexReadOnlyVerification(session, body.recoveryVerification)
+        ).recoveryVerificationResult;
+    }
+
+    return response;
 }
 
 function getMergeSession(mergeSessionId) {
@@ -823,6 +1065,7 @@ module.exports = {
     revertPublishedMerge,
     sealMergeSession,
     getMergeSession,
+    readAuthorizedMergeSession,
     authorizeArtifactHandoff,
     retrieveSealedMergeArtifact,
     mapClassPreviewResponse,
