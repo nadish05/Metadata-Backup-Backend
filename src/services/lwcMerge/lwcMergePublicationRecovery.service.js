@@ -303,10 +303,12 @@ function assertExactRecoveryIdentity({ session, operationContext, verification }
     }
 
     if (!requestedOpId && !requestedIntent) {
-        throw new LwcMergeSessionError(
-            LWC_MERGE_ERROR.RECOVERY_IDENTITY_MISMATCH,
-            'recoveryVerification requires salesforceIntentId or backendOperationId.'
-        );
+        if (!storedOpId) {
+            throw new LwcMergeSessionError(
+                LWC_MERGE_ERROR.RECOVERY_IDENTITY_MISMATCH,
+                'No active stored operation is available for confirmation.'
+            );
+        }
     }
 
     if (

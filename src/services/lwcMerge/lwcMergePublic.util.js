@@ -3,6 +3,7 @@
 const {
     MAX_PREVIEW_OBJECT_BYTES
 } = require('./lwcMergeFileContentPreview.service');
+const { buildLwcGitWorkspaceStatus } = require('../merge/mergeGitWorkspaceStatus.util');
 const { LwcMergeSessionError, LWC_MERGE_ERROR } = require('./lwcMergeSession.errors');
 
 /** Salesforce-oriented cap for full POST/GET read responses that include contentRequest. */
@@ -133,7 +134,10 @@ function sanitizePublicationForPublic(publication) {
         revertCommitSha: publication.revertCommitSha || null,
         revertedAt: publication.revertedAt || null,
         changedPathCount: (publication.changedPaths || []).length,
-        manifestDigest: publication.manifestDigest || null
+        manifestDigest: publication.manifestDigest || null,
+        observedRemoteHeadSha: publication.observedRemoteHeadSha || null,
+        freshRemoteVerification: publication.freshRemoteVerification === true,
+        verificationScope: publication.verificationScope || null
     };
 }
 
@@ -165,7 +169,10 @@ function toPublicLwcMergeSession(session, extras = {}) {
         readiness: extras.readiness || null,
         manifest: extras.includeManifest ? session.manifest : undefined,
         publication: sanitizePublicationForPublic(session.publication),
-        expiresAt: extras.expiresAt || null
+        expiresAt: extras.expiresAt || null,
+        gitWorkspaceStatus: extras.includeGitWorkspaceStatus
+            ? buildLwcGitWorkspaceStatus(session)
+            : undefined
     };
 
     if (boundedContentRead) {

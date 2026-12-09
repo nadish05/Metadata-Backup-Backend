@@ -69,14 +69,31 @@ function findApexOperation(session, verification = {}) {
             return true;
         }
 
-        return false;
+        return !requestedOpId && !requestedIntent;
     });
 
-    if (candidates.length !== 1) {
+    if (!candidates.length) {
         return null;
     }
 
-    return candidates[0];
+    if (candidates.length === 1) {
+        return candidates[0];
+    }
+
+    if (requestedOpId || requestedIntent) {
+        return null;
+    }
+
+    return candidates.reduce((latest, entry) => {
+        if (!latest) {
+            return entry;
+        }
+
+        const latestAttempt = Number(latest.operationAttempt || 0);
+        const entryAttempt = Number(entry.operationAttempt || 0);
+
+        return entryAttempt >= latestAttempt ? entry : latest;
+    }, null);
 }
 
 function assertExactApexRecoveryIdentity(session, operation, verification) {
@@ -84,10 +101,7 @@ function assertExactApexRecoveryIdentity(session, operation, verification) {
     const requestedIntent = String(verification.salesforceIntentId || '').trim();
 
     if (!requestedOpId && !requestedIntent) {
-        throw new ApexMergeError(
-            MERGE_ERROR.RECOVERY_IDENTITY_MISMATCH,
-            'recoveryVerification requires salesforceIntentId or backendOperationId.'
-        );
+        return;
     }
 
     if (requestedOpId && operation.backendOperationId !== requestedOpId) {

@@ -86,6 +86,8 @@ const {
     performLwcReadOnlyVerification,
     persistLwcVerificationSnapshot
 } = require('./lwcMergePublicationRecovery.service');
+const { buildLwcGitWorkspaceStatus } = require('../merge/mergeGitWorkspaceStatus.util');
+const { performLwcPublishedFileReview } = require('../merge/mergePublishedFileReview.service');
 
 function parseLwcSalesforceIntentId(body = {}) {
     return extractOptionalSalesforceIntentId(body, (message) =>
@@ -866,23 +868,32 @@ async function decorateLwcSessionReadResponse(lwcMergeSessionId, session, body, 
         })
     };
 
-    if (body.recoveryVerification?.requested === true) {
+    const confirmationRequest =
+        body.gitOperationConfirmation?.requested === true
+            ? body.gitOperationConfirmation
+            : body.recoveryVerification?.requested === true
+              ? body.recoveryVerification
+              : null;
+
+    if (confirmationRequest) {
         const verification = await performLwcReadOnlyVerification(
             session,
-            body.recoveryVerification
+            confirmationRequest
         );
 
+        response.gitOperationConfirmationResult =
+            verification.recoveryVerificationResult;
         response.recoveryVerificationResult =
             verification.recoveryVerificationResult;
 
         if (
-            body.recoveryVerification.persistSnapshot === true &&
+            confirmationRequest.persistSnapshot === true &&
             verification.verifiedPublicationPreview
         ) {
             const updated = persistLwcVerificationSnapshot(
                 lwcMergeSessionId,
                 session,
-                body.recoveryVerification.expectedRevision,
+                confirmationRequest.expectedRevision,
                 verification.verifiedPublicationPreview
             );
 
@@ -896,6 +907,14 @@ async function decorateLwcSessionReadResponse(lwcMergeSessionId, session, body, 
                 sessionSnapshotUpdated: true
             };
         }
+    }
+
+    if (body.publishedFileReview?.requested === true) {
+        const review = await performLwcPublishedFileReview(
+            session,
+            body.publishedFileReview
+        );
+        Object.assign(response, review);
     }
 
     return response;
@@ -914,6 +933,7 @@ async function getLwcMergeSession(lwcMergeSessionId, body = {}) {
         const payload = toPublicLwcMergeSession(session, {
             readiness,
             includeManifest: session.status === SESSION_STATUS.SEALED,
+            includeGitWorkspaceStatus: true,
             expiresAt: new Date(computeSessionExpiryMs(session)).toISOString()
         });
 
@@ -1136,6 +1156,9 @@ async function publishLwcMergeSession(lwcMergeSessionId, body = {}) {
                     freshRemoteVerification: false,
                     verificationScope: 'historical_stored_evidence'
                 },
+                gitWorkspaceStatus: buildLwcGitWorkspaceStatus(session, {
+                    idempotent: true
+                }),
                 revision: session.revision,
                 idempotent: true
             };
@@ -1189,6 +1212,9 @@ async function publishLwcMergeSession(lwcMergeSessionId, body = {}) {
                     success: true,
                     lwcMergeSessionId,
                     publication: defensiveCopyPublication(updated.publication),
+                    gitWorkspaceStatus: buildLwcGitWorkspaceStatus(updated, {
+                        idempotent: Boolean(publishResult.idempotent)
+                    }),
                     revision: updated.revision,
                     idempotent: Boolean(publishResult.idempotent)
                 };
@@ -1262,6 +1288,9 @@ async function revertLwcMergePublication(lwcMergeSessionId, body = {}) {
                     freshRemoteVerification: false,
                     verificationScope: 'historical_stored_evidence'
                 },
+                gitWorkspaceStatus: buildLwcGitWorkspaceStatus(session, {
+                    idempotent: true
+                }),
                 revision: session.revision,
                 idempotent: true
             };
@@ -1335,6 +1364,9 @@ async function revertLwcMergePublication(lwcMergeSessionId, body = {}) {
                     success: true,
                     lwcMergeSessionId,
                     publication: defensiveCopyPublication(updated.publication),
+                    gitWorkspaceStatus: buildLwcGitWorkspaceStatus(updated, {
+                        idempotent: Boolean(revertResult.idempotent)
+                    }),
                     revision: updated.revision,
                     idempotent: Boolean(revertResult.idempotent)
                 };

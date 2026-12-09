@@ -822,6 +822,8 @@ async function publishMergeSession(mergeSessionId, body = {}) {
     const inputMergePins =
         updated.inputMergePins || resolveInputMergePins(updated);
 
+    const { buildApexGitWorkspaceStatus } = require('../merge/mergeGitWorkspaceStatus.util');
+
     return {
         success: true,
         mergeSessionId,
@@ -831,7 +833,8 @@ async function publishMergeSession(mergeSessionId, body = {}) {
         publishedClasses: publishResult.publishedClasses,
         inputMergePins,
         publishOperationId: backendOperationId,
-        salesforceIntentId
+        salesforceIntentId,
+        gitWorkspaceStatus: buildApexGitWorkspaceStatus(updated)
     };
 }
 
@@ -942,6 +945,8 @@ async function revertPublishedMerge(mergeSessionId, body = {}) {
         }
     });
 
+    const { buildApexGitWorkspaceStatus } = require('../merge/mergeGitWorkspaceStatus.util');
+
     return {
         success: true,
         mergeSessionId,
@@ -950,7 +955,8 @@ async function revertPublishedMerge(mergeSessionId, body = {}) {
         revertedAt: updated.revert.revertedAt,
         revertedClasses: updated.revert.revertedClasses,
         revertOperationId: backendOperationId,
-        salesforceIntentId
+        salesforceIntentId,
+        gitWorkspaceStatus: buildApexGitWorkspaceStatus(updated)
     };
 }
 
@@ -1013,11 +1019,35 @@ async function readAuthorizedMergeSession(mergeSessionId, body = {}) {
         })
     };
 
-    if (body.recoveryVerification?.requested === true) {
-        response.recoveryVerificationResult = (
-            await performApexReadOnlyVerification(session, body.recoveryVerification)
-        ).recoveryVerificationResult;
+    const confirmationRequest =
+        body.gitOperationConfirmation?.requested === true
+            ? body.gitOperationConfirmation
+            : body.recoveryVerification?.requested === true
+              ? body.recoveryVerification
+              : null;
+
+    if (confirmationRequest) {
+        const verification = await performApexReadOnlyVerification(
+            session,
+            confirmationRequest
+        );
+        response.gitOperationConfirmationResult =
+            verification.recoveryVerificationResult;
+        response.recoveryVerificationResult =
+            verification.recoveryVerificationResult;
     }
+
+    const { performApexPublishedFileReview } = require('../merge/mergePublishedFileReview.service');
+    const { buildApexGitWorkspaceStatus } = require('../merge/mergeGitWorkspaceStatus.util');
+
+    if (body.publishedFileReview?.requested === true) {
+        Object.assign(
+            response,
+            await performApexPublishedFileReview(session, body.publishedFileReview)
+        );
+    }
+
+    response.gitWorkspaceStatus = buildApexGitWorkspaceStatus(session);
 
     return response;
 }

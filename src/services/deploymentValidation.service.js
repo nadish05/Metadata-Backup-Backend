@@ -34,6 +34,7 @@ const {
     prepareLwcValidationBindingGate,
     attachBindingCredentials,
     assertDeployBindingStillValid,
+    assertImmutableSourceCommitAtRepo,
     buildCompletedValidationBindingRecord
 } = require('./deploymentLwcValidationBinding.service');
 const profileWorkspaceCanonicalContentService = require('./profileWorkspaceCanonicalContent.service');
@@ -3633,9 +3634,7 @@ async function validateDeployment({
                 repoUrl: deploymentPackage.repoUrl,
                 sourceBranch:
                     deploymentPackage.sourceBranch || deploymentPackage.branch,
-                sourceCommitSha: lwcBindingGate.active
-                    ? lwcBindingGate.context.authoritativeSourceCommitSha
-                    : null
+                sourceCommitSha: lwcBindingGate.workspaceSourceCommitSha || null
             });
     }
 
@@ -3746,27 +3745,41 @@ async function validateDeployment({
         ) {
             let lwcDeployBindingBlocked = false;
 
-            if (lwcBindingGate.active && deploymentMode === 'DEPLOY') {
+            if (deploymentMode === 'DEPLOY') {
                 try {
                     const repoPath = await deploymentWorkspaceService.prepareRepository(
                         deploymentPackage.repoUrl
                     );
 
-                    await assertDeployBindingStillValid({
-                        context: lwcBindingGate.context,
-                        deploymentPackage,
-                        repoPath,
-                        refreshToken,
-                        instanceUrl,
-                        orgId,
-                        generatedDeploymentPackage
-                    });
+                    if (lwcBindingGate.active) {
+                        await assertDeployBindingStillValid({
+                            context: lwcBindingGate.context,
+                            deploymentPackage,
+                            repoPath,
+                            refreshToken,
+                            instanceUrl,
+                            orgId,
+                            generatedDeploymentPackage
+                        });
+                    } else if (lwcBindingGate.workspaceSourceCommitSha) {
+                        await assertImmutableSourceCommitAtRepo({
+                            repoPath,
+                            sourceBranch:
+                                deploymentPackage.sourceBranch ||
+                                deploymentPackage.branch,
+                            sourceCommitSha: lwcBindingGate.workspaceSourceCommitSha
+                        });
+                    }
                 } catch (error) {
-                    if (error instanceof DeploymentLwcBindingError) {
+                    if (
+                        error instanceof DeploymentLwcBindingError ||
+                        error?.code === 'LWC_BINDING_STALE_SOURCE_COMMIT'
+                    ) {
                         deploymentExecution = {
                             success: false,
                             message: error.message,
-                            lwcBindingCode: error.code,
+                            lwcBindingCode:
+                                error.code || BINDING_ERROR.STALE_SOURCE_COMMIT,
                             blocked: true
                         };
                         lwcDeployBindingBlocked = true;
@@ -4311,11 +4324,12 @@ async function validateDeployment({
         }
     }
 
+    const workspaceForBinding =
+        finalResponse.generatedWorkspace || generatedWorkspace;
+    const validatedSourceCommitSha =
+        workspaceForBinding?.validatedSourceCommitSha || null;
+
     if (lwcBindingGate.active) {
-        const workspaceForBinding =
-            finalResponse.generatedWorkspace || generatedWorkspace;
-        const validatedSourceCommitSha =
-            workspaceForBinding?.validatedSourceCommitSha || null;
         const lwcValidationBinding = buildCompletedValidationBindingRecord({
             validationId,
             context: lwcBindingGate.context,
@@ -4333,6 +4347,16 @@ async function validateDeployment({
             finalResponse.lwcValidationBinding = lwcValidationBinding;
             finalResponse.validatedSourceCommitSha = validatedSourceCommitSha;
         }
+    } else if (
+        validatedSourceCommitSha &&
+        validationId &&
+        deploymentCheckOnlyGateService.isCheckOnlySuccess(
+            finalResponse.checkOnlyDeployment
+        ) &&
+        finalResponse.deploymentReadiness?.canDeploy === true &&
+        finalResponse.deploymentExecution?.success !== true
+    ) {
+        finalResponse.validatedSourceCommitSha = validatedSourceCommitSha;
     }
 
     return finalResponse;

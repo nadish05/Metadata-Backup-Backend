@@ -93,16 +93,82 @@ function normalizeHexLower(value) {
 
 function hasPartialLwcBindingFields(deploymentPackage = {}) {
     const binding = deploymentPackage.lwcMergePublicationBinding;
-    const partial =
-        deploymentPackage.sourceCommitSha ||
-        deploymentPackage.validatedValidationId ||
-        (binding && typeof binding === 'object' && Object.keys(binding).length > 0);
+    const hasBindingBlock =
+        binding && typeof binding === 'object' && Object.keys(binding).length > 0;
 
-    if (!partial) {
+    if (!hasBindingBlock) {
         return false;
     }
 
     return !isCompleteLwcBindingRequest(deploymentPackage);
+}
+
+function resolveOptionalPinnedSourceCommitSha(deploymentPackage = {}) {
+    const sha = String(deploymentPackage.sourceCommitSha || '').trim();
+
+    if (!sha) {
+        return null;
+    }
+
+    if (!isGitObjectId(sha)) {
+        throw new DeploymentLwcBindingError(
+            BINDING_ERROR.MALFORMED_SOURCE_COMMIT_SHA,
+            'sourceCommitSha must be a 40-character hexadecimal Git commit identity.'
+        );
+    }
+
+    return normalizeHexLower(sha);
+}
+
+function assertPinnedSourceValidationRecordMatches(deploymentPackage, pinnedSha) {
+    const validationId = String(deploymentPackage.validatedValidationId || '').trim();
+
+    if (!validationId) {
+        throw new DeploymentLwcBindingError(
+            BINDING_ERROR.MISSING_VALIDATED_VALIDATION_ID,
+            'validatedValidationId is required when deploying with a pinned sourceCommitSha.'
+        );
+    }
+
+    const job = deploymentValidationStatusStore.getJob(validationId);
+
+    if (!job) {
+        throw new DeploymentLwcBindingError(
+            BINDING_ERROR.VALIDATION_NOT_FOUND,
+            'Referenced validation record was not found or has expired.'
+        );
+    }
+
+    if (job.status !== deploymentValidationStatusStore.STATUS.COMPLETED) {
+        throw new DeploymentLwcBindingError(
+            BINDING_ERROR.VALIDATION_NOT_SUCCESSFUL,
+            'Referenced validation did not complete successfully.'
+        );
+    }
+
+    if (job.result?.deploymentExecution?.success === true) {
+        throw new DeploymentLwcBindingError(
+            BINDING_ERROR.VALIDATION_DEPLOY_ALREADY_RUN,
+            'Referenced validation already executed an actual deployment.'
+        );
+    }
+
+    if (!isCheckOnlySuccess(job.result?.checkOnlyDeployment)) {
+        throw new DeploymentLwcBindingError(
+            BINDING_ERROR.VALIDATION_NOT_SUCCESSFUL,
+            'Referenced validation did not complete a successful check-only validation.'
+        );
+    }
+
+    const storedSha = normalizeHexLower(job.result?.validatedSourceCommitSha);
+
+    if (!storedSha || storedSha !== normalizeHexLower(pinnedSha)) {
+        throw new DeploymentLwcBindingError(
+            BINDING_ERROR.VALIDATION_BINDING_MISMATCH,
+            'Requested sourceCommitSha does not match the validated deployment record.',
+            { requested: pinnedSha, stored: storedSha || null }
+        );
+    }
 }
 
 function isCompleteLwcBindingRequest(deploymentPackage = {}) {
@@ -725,7 +791,29 @@ async function prepareLwcValidationBindingGate({
     const bindingRequested = assertBindingRequestContract(deploymentPackage);
 
     if (!bindingRequested) {
-        return { active: false, context: null };
+        const workspaceSourceCommitSha =
+            resolveOptionalPinnedSourceCommitSha(deploymentPackage);
+
+        if (workspaceSourceCommitSha && deploymentMode === 'DEPLOY') {
+            assertPinnedSourceValidationRecordMatches(
+                deploymentPackage,
+                workspaceSourceCommitSha
+            );
+        } else if (
+            workspaceSourceCommitSha &&
+            deploymentPackage.validatedValidationId
+        ) {
+            throw new DeploymentLwcBindingError(
+                BINDING_ERROR.INVALID_LWC_BINDING,
+                'validatedValidationId is only permitted for deploymentMode DEPLOY.'
+            );
+        }
+
+        return {
+            active: false,
+            context: null,
+            workspaceSourceCommitSha
+        };
     }
 
     const context = await verifyAuthoritativePublicationBinding({
@@ -772,7 +860,11 @@ async function prepareLwcValidationBindingGate({
         );
     }
 
-    return { active: true, context };
+    return {
+        active: true,
+        context,
+        workspaceSourceCommitSha: context.authoritativeSourceCommitSha
+    };
 }
 
 function buildCompletedValidationBindingRecord({
@@ -901,5 +993,7 @@ module.exports = {
     attachBindingCredentials,
     computeDeploymentScopeFingerprint,
     computeDeploymentContentFingerprint,
+    resolveOptionalPinnedSourceCommitSha,
+    assertPinnedSourceValidationRecordMatches,
     APPROVED_LWC_MERGE_REPOSITORY_URL
 };
