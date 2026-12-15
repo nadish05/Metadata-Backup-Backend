@@ -10,8 +10,12 @@ const {
     generateMergeAiSummary,
     normalizeRequest,
     MERGE_KIND,
+    ANALYSIS_TARGET,
     SUMMARY_SCOPE
 } = require('./mergeAiSummary.service');
+const { CHANGE_CLASSIFICATION } = require('../lwcMerge/lwcMergeInventory.service');
+const { RESOLUTION_STATUS } = require('../lwcMerge/lwcMergeFile.service');
+const { updateSession: updateLwcSession } = require('../lwcMerge/lwcMergeSession.store');
 const { MERGE_AI_SUMMARY_ERROR, MergeAiSummaryError } = require('./mergeAiSummary.errors');
 const {
     clearAllSessions: clearApexSessions,
@@ -1094,6 +1098,275 @@ async function main() {
             result.mergeAiSummary.errorCode,
             MERGE_AI_SUMMARY_ERROR.AI_RATE_LIMITED
         );
+    });
+
+    await run('LWC PROPOSED FILE summary uses source destination proposed context', async () => {
+        clearLwcSessions();
+        aiCalls = 0;
+        const rel = 'force-app/main/default/lwc/demo/demo.js';
+
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            revision: 12,
+            previewIdentity: 'preview-1',
+            bundles: [
+                {
+                    bundleIdentity: 'demo',
+                    metadataName: 'demo',
+                    bundleDirectory: 'force-app/main/default/lwc/demo',
+                    inventory: {
+                        files: [
+                            {
+                                relativePath: rel,
+                                base: { exists: true, sha256: 'a', blobId: 'b1' },
+                                source: { exists: true, sha256: 'b', blobId: 'b2' },
+                                destination: { exists: true, sha256: 'c', blobId: 'b3' }
+                            }
+                        ]
+                    },
+                    proposedByteStore: new Map([
+                        [rel, Buffer.from('export default class Demo { run(){} }')]
+                    ]),
+                    preview: {
+                        files: [
+                            {
+                                relativePath: rel,
+                                fileType: 'JS',
+                                changeClassification:
+                                    CHANGE_CLASSIFICATION.BOTH_MODIFIED_DIFFERENTLY,
+                                resolutionStatus: RESOLUTION_STATUS.AUTO_RESOLVED,
+                                proposedAction: 'MODIFY',
+                                result: {
+                                    sha256: require('crypto')
+                                        .createHash('sha256')
+                                        .update('export default class Demo { run(){} }')
+                                        .digest('hex')
+                                }
+                            }
+                        ],
+                        summary: {}
+                    }
+                }
+            ]
+        });
+
+        let capturedPrompt = '';
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'LWC',
+                scope: 'FILE',
+                target: 'PROPOSED',
+                sessionId: session.lwcMergeSessionId,
+                bundleIdentity: 'demo',
+                relativePath: rel,
+                expectedRevision: 12
+            },
+            {
+                generateText: async (prompt) => {
+                    aiCalls += 1;
+                    capturedPrompt = prompt;
+                    return {
+                        text: 'Executive Summary:\nProposed file',
+                        provider: 'gemini',
+                        model: 'gemini-2.5-flash'
+                    };
+                },
+                loadLwcFilePreview: async (_session, _bundle, _path, file) => ({
+                    file,
+                    fileContent: {
+                        bundleIdentity: 'demo',
+                        relativePath: rel,
+                        fileType: 'JS',
+                        changeClassification: file.changeClassification,
+                        resolutionStatus: file.resolutionStatus,
+                        source: { availability: 'PRESENT', excerpt: 'source code' },
+                        destination: { availability: 'PRESENT', excerpt: 'dest code' },
+                        proposed: {
+                            availability: 'PRESENT',
+                            excerpt: 'export default class Demo { run(){} }'
+                        }
+                    }
+                })
+            }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.strictEqual(result.mergeAiSummary.analysisTarget, 'PROPOSED');
+        assert.strictEqual(result.mergeAiSummary.contentRevision, 12);
+        assert.ok(capturedPrompt.includes('source code'));
+        assert.ok(capturedPrompt.includes('dest code'));
+        assert.strictEqual(result.mergeAiSummary.facts.resolvedConflictCount, 1);
+        assert.strictEqual(result.mergeAiSummary.facts.unchangedFileCount, 0);
+        assert.strictEqual(aiCalls, 1);
+    });
+
+    await run('LWC PROPOSED revision mismatch rejected', async () => {
+        clearLwcSessions();
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            revision: 3,
+            bundles: []
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody(),
+                        mergeKind: 'LWC',
+                        scope: 'OVERALL',
+                        target: 'PROPOSED',
+                        sessionId: session.lwcMergeSessionId,
+                        expectedRevision: 2
+                    },
+                    { generateText: mockGenerateText() }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.REVISION_MISMATCH
+        );
+    });
+
+    await run('Apex PROPOSED CLASS uses composed artifacts', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            gitPins: {
+                sourceHeadSha: 's'.repeat(40),
+                destinationHeadSha: 'd'.repeat(40)
+            },
+            classes: [
+                {
+                    metadataName: 'Foo',
+                    filePath: 'force-app/main/default/classes/Foo.cls',
+                    metaXmlPath: 'force-app/main/default/classes/Foo.cls-meta.xml',
+                    mergeMode: 'METHOD',
+                    conflictState: 'RESOLVED',
+                    methodMerge: {
+                        methods: [{ methodKey: 'run', status: 'RESOLVED' }],
+                        methodResolutions: [{ methodKey: 'run', side: 'SOURCE' }],
+                        conflictCount: 0,
+                        resolved: true,
+                        compositionReady: true
+                    },
+                    artifacts: {
+                        cls: {
+                            content: 'public class Foo { void run(){} }',
+                            conflict: false
+                        },
+                        metaXml: { content: '<ApexClass/>', conflict: false }
+                    }
+                }
+            ]
+        });
+
+        let capturedPrompt = '';
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'CLASS',
+                target: 'PROPOSED',
+                metadataName: 'Foo',
+                sessionId: session.mergeSessionId
+            },
+            {
+                generateText: async (prompt) => {
+                    aiCalls += 1;
+                    capturedPrompt = prompt;
+                    return { text: 'Executive Summary:\nApex proposed', provider: 'gemini' };
+                },
+                readApexPublishedFileBytes: async () => null
+            }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.strictEqual(result.mergeAiSummary.analysisTarget, 'PROPOSED');
+        assert.ok(result.mergeAiSummary.contentFingerprint);
+        assert.ok(capturedPrompt.includes('void run()'));
+        assert.strictEqual(result.mergeAiSummary.publishedCommitSha, undefined);
+    });
+
+    await run('LWC PROPOSED obsolete when revision changes during AI', async () => {
+        clearLwcSessions();
+        const rel = 'force-app/main/default/lwc/demo/demo.js';
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            revision: 5,
+            previewIdentity: 'p1',
+            bundles: [
+                {
+                    bundleIdentity: 'demo',
+                    metadataName: 'demo',
+                    bundleDirectory: 'force-app/main/default/lwc/demo',
+                    inventory: { files: [{ relativePath: rel }] },
+                    proposedByteStore: new Map([[rel, Buffer.from('x')]]),
+                    preview: {
+                        files: [
+                            {
+                                relativePath: rel,
+                                fileType: 'JS',
+                                changeClassification: CHANGE_CLASSIFICATION.SOURCE_MODIFIED,
+                                resolutionStatus: RESOLUTION_STATUS.AUTO_RESOLVED,
+                                proposedAction: 'MODIFY',
+                                result: { sha256: 'a'.repeat(64) }
+                            }
+                        ],
+                        summary: {}
+                    }
+                }
+            ]
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody(),
+                        mergeKind: 'LWC',
+                        scope: 'FILE',
+                        target: 'PROPOSED',
+                        sessionId: session.lwcMergeSessionId,
+                        bundleIdentity: 'demo',
+                        relativePath: rel,
+                        expectedRevision: 5
+                    },
+                    {
+                        generateText: async () => {
+                            updateLwcSession(session.lwcMergeSessionId, { revision: 6 });
+                            return { text: 'Executive Summary:\nLate', provider: 'gemini' };
+                        },
+                        loadLwcFilePreview: async (_s, _b, _p, file) => ({
+                            file,
+                            fileContent: {
+                                relativePath: rel,
+                                proposed: { availability: 'PRESENT', excerpt: 'x' }
+                            }
+                        })
+                    }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.PROPOSED_OBSOLETE
+        );
+    });
+
+    await run('normalizeRequest accepts PROPOSED FILE', () => {
+        const request = normalizeRequest({
+            mergeKind: 'LWC',
+            scope: 'FILE',
+            target: 'PROPOSED',
+            sessionId: 'x',
+            bundleIdentity: 'demo',
+            relativePath: 'force-app/main/default/lwc/demo/demo.js',
+            expectedRevision: 1
+        });
+        assert.strictEqual(request.analysisTarget, ANALYSIS_TARGET.PROPOSED);
+        assert.strictEqual(request.scope, SUMMARY_SCOPE.FILE);
     });
 
     await run('Gemini 503 retry remains bounded', async () => {

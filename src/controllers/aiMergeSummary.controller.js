@@ -65,7 +65,15 @@ async function postMergeAiSummary(req, res) {
                     : code === MERGE_AI_SUMMARY_ERROR.AI_TIMEOUT ||
                         code === MERGE_AI_SUMMARY_ERROR.CONTEXT_PREP_TIMEOUT
                       ? 504
-                      : 503;
+                      : code === MERGE_AI_SUMMARY_ERROR.PUBLICATION_OBSOLETE ||
+                          code === MERGE_AI_SUMMARY_ERROR.PROPOSED_OBSOLETE ||
+                          code === MERGE_AI_SUMMARY_ERROR.REVISION_MISMATCH ||
+                          code === MERGE_AI_SUMMARY_ERROR.COMMIT_MISMATCH
+                        ? 409
+                        : code === MERGE_AI_SUMMARY_ERROR.PROPOSED_UNAVAILABLE ||
+                            code === MERGE_AI_SUMMARY_ERROR.CONTEXT_UNAVAILABLE
+                          ? 422
+                          : 503;
 
             return res.status(status).json(result);
         }
