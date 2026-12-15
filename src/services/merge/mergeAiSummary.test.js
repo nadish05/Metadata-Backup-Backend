@@ -1,0 +1,1130 @@
+'use strict';
+
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const {
+    generateMergeAiSummary,
+    normalizeRequest,
+    MERGE_KIND,
+    SUMMARY_SCOPE
+} = require('./mergeAiSummary.service');
+const { MERGE_AI_SUMMARY_ERROR, MergeAiSummaryError } = require('./mergeAiSummary.errors');
+const {
+    clearAllSessions: clearApexSessions,
+    createSessionRecord: createApexSession,
+    updateSession: updateApexSession
+} = require('../apexMerge/mergeSession.store');
+const { clearAllSessions: clearLwcSessions, createSessionRecord: createLwcSession, sealSession } = require('../lwcMerge/lwcMergeSession.store');
+const { PUBLISH_STATE } = require('../apexMerge/apexMergePublish.service');
+const { LWC_PUBLISH_STATE, LWC_REVERT_STATE } = require('../lwcMerge/lwcMergePublish.state');
+const {
+    setResolveOrgIdentityForTests: setApexOrg,
+    resetResolveOrgIdentityForTests: resetApexOrg
+} = require('../apexMerge/apexMergeAuth.util');
+const {
+    setResolveOrgIdentityForTests: setLwcOrg,
+    resetResolveOrgIdentityForTests: resetLwcOrg
+} = require('../lwcMerge/lwcMergeAuth.util');
+const {
+    registerDisposableRepositoryWriteAuthorization,
+    resetDisposableRepositoryWriteAuthorization
+} = require('../lwcMerge/lwcMergePublishAuth.util');
+const {
+    setLwcMergeRepositoryAccessForTests,
+    resetLwcMergeRepositoryAccessForTests
+} = require('../lwcMerge/lwcMergeSessionGit.util');
+const { generateWithGeminiRetry, generateAiText } = require('../aiTextGeneration.service');
+
+let pass = 0;
+let fail = 0;
+let aiCalls = 0;
+
+function run(name, fn) {
+    return Promise.resolve()
+        .then(() => fn())
+        .then(() => {
+            pass += 1;
+            console.log(`PASS: ${name}`);
+        })
+        .catch((error) => {
+            fail += 1;
+            console.error(`FAIL: ${name}`);
+            console.error(error);
+            process.exitCode = 1;
+        });
+}
+
+function authBody(overrides = {}) {
+    return {
+        comparisonId: 'cmp-1',
+        deploymentPlanId: 'plan-1',
+        refreshToken: 'rt',
+        instanceUrl: 'https://example.my.salesforce.com',
+        orgId: '00DTESTORG',
+        ...overrides
+    };
+}
+
+function mockGenerateText(text = 'Executive Summary:\nExample') {
+    return async () => {
+        aiCalls += 1;
+        return { text, provider: 'gemini', model: 'gemini-2.5-flash' };
+    };
+}
+
+function delay(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function makeApexPublishedEntries(names) {
+    return names.map((metadataName) => ({
+        metadataName,
+        filePath: `force-app/main/default/classes/${metadataName}.cls`
+    }));
+}
+
+function makeApexClassUnits(names, conflictCount = 1) {
+    return names.map((metadataName) => ({
+        metadataName,
+        filePath: `force-app/main/default/classes/${metadataName}.cls`,
+        metaXmlPath: `force-app/main/default/classes/${metadataName}.cls-meta.xml`,
+        mergeMode: 'METHOD',
+        conflictState: 'RESOLVED',
+        methodMerge: {
+            methods: [{ methodKey: 'run', status: 'RESOLVED', chosenFrom: 'SOURCE' }],
+            methodResolutions: [],
+            conflictCount
+        },
+        artifacts: {
+            cls: {
+                content: `public class ${metadataName} { /* session artifact */ }`,
+                conflict: false
+            },
+            metaXml: { content: '<ApexClass/>', conflict: false }
+        }
+    }));
+}
+
+function makeLwcBundles(count) {
+    const bundles = [];
+
+    for (let i = 0; i < count; i += 1) {
+        const name = `bundle${i}`;
+        const rel = `force-app/main/default/lwc/${name}/${name}.js`;
+        bundles.push({
+            bundleIdentity: name,
+            metadataName: name,
+            bundleDirectory: `force-app/main/default/lwc/${name}`,
+            preview: {
+                files: [
+                    {
+                        relativePath: rel,
+                        fileType: 'JS',
+                        changeClassification: 'MODIFIED',
+                        resolutionStatus: 'RESOLVED_CONFLICT'
+                    }
+                ],
+                summary: {}
+            }
+        });
+    }
+
+    return bundles;
+}
+
+function inventoryForBundles(bundles) {
+    return bundles.map((bundle) => {
+        const rel = bundle.preview.files[0].relativePath;
+        return {
+            relativePath: rel,
+            proposedAction: 'MODIFY',
+            deleted: false,
+            prePublishExists: true,
+            postPublishSha256: 'abc'
+        };
+    });
+}
+
+function initLwcPublishedRepo(content = 'export default class Demo {}\n') {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-ai-lwc-'));
+    execFileSync('git', ['init', '-b', 'Gym'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+    const bundleDir = path.join(dir, 'force-app', 'main', 'default', 'lwc', 'demo');
+    fs.mkdirSync(bundleDir, { recursive: true });
+    const rel = 'force-app/main/default/lwc/demo/demo.js';
+    fs.writeFileSync(path.join(bundleDir, 'demo.js'), content);
+    execFileSync('git', ['add', '.'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'pub'], { cwd: dir });
+    const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+    return { dir, sha, rel };
+}
+
+async function main() {
+    setApexOrg(async () => '00DTESTORG');
+    setLwcOrg(async () => '00DTESTORG');
+
+    await run('rejects invalid provider before AI', async () => {
+        aiCalls = 0;
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody(),
+                        mergeKind: 'APEX',
+                        scope: 'OVERALL',
+                        sessionId: 'missing',
+                        provider: 'claude'
+                    },
+                    { generateText: mockGenerateText() }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.UNSUPPORTED_PROVIDER
+        );
+        assert.strictEqual(aiCalls, 0);
+    });
+
+    await run('APEX CLASS summary uses mocked AI', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const commit = 'a'.repeat(40);
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            repoUrl: 'https://github.com/example/approved.git',
+            sourceBranch: 'Gym',
+            destinationBranch: 'main',
+            publish: {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: commit,
+                publishedClasses: [
+                    {
+                        metadataName: 'Foo',
+                        filePath: 'force-app/main/default/classes/Foo.cls'
+                    }
+                ]
+            },
+            classes: [
+                {
+                    metadataName: 'Foo',
+                    filePath: 'force-app/main/default/classes/Foo.cls',
+                    metaXmlPath: 'force-app/main/default/classes/Foo.cls-meta.xml',
+                    mergeMode: 'METHOD',
+                    conflictState: 'RESOLVED',
+                    methodMerge: {
+                        methods: [
+                            {
+                                methodKey: 'run',
+                                status: 'RESOLVED',
+                                chosenFrom: 'SOURCE'
+                            }
+                        ],
+                        methodResolutions: [{ methodKey: 'run', side: 'SOURCE' }],
+                        conflictCount: 0
+                    },
+                    artifacts: {
+                        cls: { content: 'public class Foo { void run(){} }', conflict: false },
+                        metaXml: { content: '<ApexClass/>', conflict: false }
+                    }
+                }
+            ]
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'CLASS',
+                sessionId: session.mergeSessionId,
+                metadataName: 'Foo',
+                commitSha: commit,
+                provider: 'openai'
+            },
+            {
+                generateText: mockGenerateText('Executive Summary:\nApex class'),
+                readApexPublishedFileBytes: async () =>
+                    Buffer.from('public class Foo { void run(){} }')
+            }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.strictEqual(result.mergeAiSummary.generated, true);
+        assert.strictEqual(result.mergeAiSummary.scope, 'CLASS');
+        assert.strictEqual(aiCalls, 1);
+    });
+
+    await run('LWC BUNDLE summary reads published Git bytes', async () => {
+        clearLwcSessions();
+        resetLwcMergeRepositoryAccessForTests();
+        resetDisposableRepositoryWriteAuthorization();
+        aiCalls = 0;
+
+        const fixture = initLwcPublishedRepo();
+        registerDisposableRepositoryWriteAuthorization({ fixtureRoot: fixture.dir });
+        setLwcMergeRepositoryAccessForTests({ mode: 'direct', repoPath: fixture.dir });
+
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            repoUrl: 'https://github.com/example/approved.git',
+            sourceBranch: 'Gym',
+            destinationBranch: 'main',
+            bundles: [
+                {
+                    bundleIdentity: 'demo',
+                    metadataName: 'demo',
+                    bundleDirectory: 'force-app/main/default/lwc/demo',
+                    preview: {
+                        files: [
+                            {
+                                relativePath: fixture.rel,
+                                fileType: 'JS',
+                                changeClassification: 'MODIFIED',
+                                resolutionStatus: 'RESOLVED'
+                            }
+                        ],
+                        summary: { modifiedFileCount: 1 }
+                    }
+                }
+            ],
+            publication: {
+                publicationId: 'pub-1',
+                publishState: LWC_PUBLISH_STATE.PUBLISHED,
+                revertState: LWC_REVERT_STATE.NOT_REVERTED,
+                publishedCommitSha: fixture.sha,
+                observedRemoteHeadSha: fixture.sha,
+                reconciliation: { currentPathsVerified: true },
+                pathInventory: [
+                    {
+                        relativePath: fixture.rel,
+                        proposedAction: 'MODIFY',
+                        deleted: false,
+                        prePublishExists: true,
+                        postPublishSha256: 'abc'
+                    }
+                ]
+            }
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'LWC',
+                scope: 'BUNDLE',
+                sessionId: session.lwcMergeSessionId,
+                bundleIdentity: 'demo',
+                commitSha: fixture.sha,
+                provider: 'gemini'
+            },
+            { generateText: mockGenerateText('Executive Summary:\nLWC bundle') }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.ok(result.mergeAiSummary.summaryText.includes('Executive Summary'));
+        assert.strictEqual(aiCalls, 1);
+
+        fs.rmSync(fixture.dir, { recursive: true, force: true });
+        resetLwcMergeRepositoryAccessForTests();
+        resetDisposableRepositoryWriteAuthorization();
+    });
+
+    await run('LWC NO_CHANGES publication allowed', async () => {
+        clearLwcSessions();
+        aiCalls = 0;
+        const sha = 'b'.repeat(40);
+
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            bundles: [
+                {
+                    bundleIdentity: 'demo',
+                    metadataName: 'demo',
+                    bundleDirectory: 'force-app/main/default/lwc/demo',
+                    preview: { files: [], summary: {} }
+                }
+            ],
+            publication: {
+                publicationId: 'pub-2',
+                publishState: LWC_PUBLISH_STATE.NO_CHANGES,
+                revertState: LWC_REVERT_STATE.NOT_REVERTED,
+                observedRemoteHeadSha: sha,
+                reconciliation: { currentPathsVerified: true },
+                pathInventory: []
+            }
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'LWC',
+                scope: 'OVERALL',
+                sessionId: session.lwcMergeSessionId,
+                commitSha: sha
+            },
+            { generateText: mockGenerateText() }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.strictEqual(result.mergeAiSummary.facts.noChangesRequired, true);
+    });
+
+    await run('unpublished session rejected before AI', async () => {
+        clearLwcSessions();
+        aiCalls = 0;
+
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            bundles: [],
+            publication: {
+                publishState: LWC_PUBLISH_STATE.PUBLISH_OUTCOME_UNKNOWN
+            }
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody(),
+                        mergeKind: 'LWC',
+                        scope: 'OVERALL',
+                        sessionId: session.lwcMergeSessionId
+                    },
+                    { generateText: mockGenerateText() }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.PUBLICATION_UNAVAILABLE
+        );
+        assert.strictEqual(aiCalls, 0);
+    });
+
+    await run('commit mismatch maps to COMMIT_MISMATCH', async () => {
+        clearLwcSessions();
+        aiCalls = 0;
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            publication: {
+                publishState: LWC_PUBLISH_STATE.PUBLISHED,
+                revertState: LWC_REVERT_STATE.NOT_REVERTED,
+                publishedCommitSha: 'c'.repeat(40),
+                reconciliation: { currentPathsVerified: true },
+                pathInventory: [{ relativePath: 'x', deleted: false }]
+            }
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody(),
+                        mergeKind: 'LWC',
+                        scope: 'OVERALL',
+                        sessionId: session.lwcMergeSessionId,
+                        commitSha: 'd'.repeat(40)
+                    },
+                    { generateText: mockGenerateText() }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.COMMIT_MISMATCH
+        );
+        assert.strictEqual(aiCalls, 0);
+    });
+
+    await run('Gemini 429 maps to AI_RATE_LIMITED response', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const commit = 'e'.repeat(40);
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            publish: {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: commit,
+                publishedClasses: []
+            },
+            classes: []
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'OVERALL',
+                sessionId: session.mergeSessionId,
+                commitSha: commit
+            },
+            {
+                generateText: async () => {
+                    aiCalls += 1;
+                    const error = new Error('429 rate limit');
+                    error.code = 'AI_RATE_LIMITED';
+                    throw error;
+                }
+            }
+        );
+
+        assert.strictEqual(result.success, false);
+        assert.strictEqual(
+            result.mergeAiSummary.errorCode,
+            MERGE_AI_SUMMARY_ERROR.AI_RATE_LIMITED
+        );
+    });
+
+    await run('APEX OVERALL summary', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const commit = 'f'.repeat(40);
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            publish: {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: commit,
+                publishedClasses: []
+            },
+            classes: [
+                {
+                    metadataName: 'Bar',
+                    filePath: 'force-app/main/default/classes/Bar.cls',
+                    mergeMode: 'FULL',
+                    conflictState: 'NONE',
+                    artifacts: {
+                        cls: { content: 'public class Bar {}', conflict: false },
+                        metaXml: { content: '<ApexClass/>', conflict: false }
+                    }
+                }
+            ]
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'OVERALL',
+                sessionId: session.mergeSessionId,
+                commitSha: commit
+            },
+            { generateText: mockGenerateText() }
+        );
+
+        assert.strictEqual(result.mergeAiSummary.scope, 'OVERALL');
+        assert.strictEqual(aiCalls, 1);
+    });
+
+    await run('cross-org access rejected before AI', async () => {
+        clearLwcSessions();
+        aiCalls = 0;
+        const sha = '1'.repeat(40);
+        const session = createLwcSession({
+            ...authBody({ comparisonId: 'cmp-1', deploymentPlanId: 'plan-1' }),
+            ownerVerifiedOrgId: '00DOTHERORG',
+            publication: {
+                publishState: LWC_PUBLISH_STATE.PUBLISHED,
+                revertState: LWC_REVERT_STATE.NOT_REVERTED,
+                publishedCommitSha: sha,
+                reconciliation: { currentPathsVerified: true },
+                pathInventory: []
+            }
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody({ orgId: '00DTESTORG' }),
+                        mergeKind: 'LWC',
+                        scope: 'OVERALL',
+                        sessionId: session.lwcMergeSessionId,
+                        commitSha: sha
+                    },
+                    { generateText: mockGenerateText() }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.UNAUTHORIZED
+        );
+        assert.strictEqual(aiCalls, 0);
+    });
+
+    await run('normalizeRequest rejects CLASS on LWC', () => {
+        assert.throws(
+            () =>
+                normalizeRequest({
+                    mergeKind: 'LWC',
+                    scope: 'CLASS',
+                    sessionId: 'x',
+                    metadataName: 'Foo'
+                }),
+            (error) => error instanceof MergeAiSummaryError
+        );
+    });
+
+    await run('LWC OVERALL PUBLISHED uses published Git context', async () => {
+        clearLwcSessions();
+        resetLwcMergeRepositoryAccessForTests();
+        resetDisposableRepositoryWriteAuthorization();
+        aiCalls = 0;
+
+        const fixture = initLwcPublishedRepo('const GIT_ONLY = true;\n');
+        registerDisposableRepositoryWriteAuthorization({ fixtureRoot: fixture.dir });
+        setLwcMergeRepositoryAccessForTests({ mode: 'direct', repoPath: fixture.dir });
+
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            bundles: [
+                {
+                    bundleIdentity: 'demo',
+                    metadataName: 'demo',
+                    bundleDirectory: 'force-app/main/default/lwc/demo',
+                    preview: {
+                        files: [
+                            {
+                                relativePath: fixture.rel,
+                                fileType: 'JS',
+                                changeClassification: 'MODIFIED',
+                                resolutionStatus: 'RESOLVED'
+                            }
+                        ],
+                        summary: { modifiedFileCount: 1 }
+                    }
+                }
+            ],
+            publication: {
+                publicationId: 'pub-overall',
+                publishState: LWC_PUBLISH_STATE.PUBLISHED,
+                revertState: LWC_REVERT_STATE.NOT_REVERTED,
+                publishedCommitSha: fixture.sha,
+                observedRemoteHeadSha: fixture.sha,
+                reconciliation: { currentPathsVerified: true },
+                pathInventory: [
+                    {
+                        relativePath: fixture.rel,
+                        proposedAction: 'MODIFY',
+                        deleted: false,
+                        prePublishExists: true,
+                        postPublishSha256: 'abc',
+                        changeStatus: 'modified'
+                    }
+                ]
+            }
+        });
+
+        let capturedPrompt = '';
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'LWC',
+                scope: 'OVERALL',
+                sessionId: session.lwcMergeSessionId,
+                commitSha: fixture.sha
+            },
+            {
+                generateText: async (prompt) => {
+                    aiCalls += 1;
+                    capturedPrompt = prompt;
+                    return { text: 'Executive Summary:\nOverall', provider: 'gemini' };
+                }
+            }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.strictEqual(result.mergeAiSummary.scope, 'OVERALL');
+        assert.ok(capturedPrompt.includes('GIT_ONLY'));
+        assert.strictEqual(aiCalls, 1);
+
+        fs.rmSync(fixture.dir, { recursive: true, force: true });
+        resetLwcMergeRepositoryAccessForTests();
+        resetDisposableRepositoryWriteAuthorization();
+    });
+
+    await run('cross-plan access rejected before AI', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const commit = '2'.repeat(40);
+        const session = createApexSession({
+            ...authBody({ deploymentPlanId: 'plan-session' }),
+            ownerVerifiedOrgId: '00DTESTORG',
+            deploymentPlanId: 'plan-session',
+            publish: {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: commit,
+                publishedClasses: []
+            },
+            classes: []
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody({ deploymentPlanId: 'plan-other' }),
+                        mergeKind: 'APEX',
+                        scope: 'OVERALL',
+                        sessionId: session.mergeSessionId,
+                        commitSha: commit
+                    },
+                    { generateText: mockGenerateText() }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.UNAUTHORIZED
+        );
+        assert.strictEqual(aiCalls, 0);
+    });
+
+    await run('multiple Apex publish operations count published classes', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const commit = '3'.repeat(40);
+        const published = makeApexPublishedEntries(['Alpha', 'Beta']);
+        const classes = [
+            ...makeApexClassUnits(['Alpha', 'Beta']),
+            ...makeApexClassUnits(['UnpublishedOnly'])
+        ];
+
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            publish: {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: commit,
+                publishedClasses: published
+            },
+            publishOperations: [
+                { operationType: 'PUBLISH', state: 'CONFIRMED', operationId: 'op-1' },
+                { operationType: 'PUBLISH', state: 'CONFIRMED', operationId: 'op-2' }
+            ],
+            classes
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'OVERALL',
+                sessionId: session.mergeSessionId,
+                commitSha: commit
+            },
+            {
+                generateText: mockGenerateText(),
+                readApexPublishedFileBytes: async () => Buffer.from('public class X {}')
+            }
+        );
+
+        assert.strictEqual(result.mergeAiSummary.facts.classCount, 2);
+        assert.strictEqual(result.mergeAiSummary.facts.publishedClassCount, 2);
+        assert.strictEqual(aiCalls, 1);
+    });
+
+    await run('AI prompt prefers published Git bytes over session artifacts', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const commit = '4'.repeat(40);
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            publish: {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: commit,
+                publishedClasses: makeApexPublishedEntries(['Foo'])
+            },
+            classes: makeApexClassUnits(['Foo'])
+        });
+
+        let capturedPrompt = '';
+
+        await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'CLASS',
+                metadataName: 'Foo',
+                sessionId: session.mergeSessionId,
+                commitSha: commit
+            },
+            {
+                generateText: async (prompt) => {
+                    aiCalls += 1;
+                    capturedPrompt = prompt;
+                    return { text: 'Executive Summary:\nGit wins', provider: 'gemini' };
+                },
+                readApexPublishedFileBytes: async () =>
+                    Buffer.from('public class Foo { /* GIT_PUBLISHED_TRUTH */ }')
+            }
+        );
+
+        assert.ok(capturedPrompt.includes('GIT_PUBLISHED_TRUTH'));
+        assert.ok(!capturedPrompt.includes('session artifact'));
+    });
+
+    await run('publication replaced during AI returns PUBLICATION_OBSOLETE', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const commit = '5'.repeat(40);
+        const replacement = '6'.repeat(40);
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            publish: {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: commit,
+                publishedClasses: makeApexPublishedEntries(['Foo'])
+            },
+            classes: makeApexClassUnits(['Foo'])
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody(),
+                        mergeKind: 'APEX',
+                        scope: 'OVERALL',
+                        sessionId: session.mergeSessionId,
+                        commitSha: commit
+                    },
+                    {
+                        readApexPublishedFileBytes: async () =>
+                            Buffer.from('public class Foo {}'),
+                        generateText: async () => {
+                            aiCalls += 1;
+                            updateApexSession(session.mergeSessionId, {
+                                publish: {
+                                    publishState: PUBLISH_STATE.PUBLISHED,
+                                    publishedCommitSha: replacement,
+                                    publishedClasses: makeApexPublishedEntries(['Foo'])
+                                }
+                            });
+                            return {
+                                text: 'Executive Summary:\nLate',
+                                provider: 'gemini'
+                            };
+                        }
+                    }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.PUBLICATION_OBSOLETE
+        );
+        assert.strictEqual(aiCalls, 1);
+    });
+
+    await run('more than 40 Apex classes keep full authoritative counts', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const commit = '7'.repeat(40);
+        const names = Array.from({ length: 45 }, (_, index) => `Cls${index}`);
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            publish: {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: commit,
+                publishedClasses: makeApexPublishedEntries(names)
+            },
+            classes: makeApexClassUnits(names, 0)
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'OVERALL',
+                sessionId: session.mergeSessionId,
+                commitSha: commit
+            },
+            {
+                generateText: mockGenerateText(),
+                readApexPublishedFileBytes: async () => Buffer.from('public class X {}')
+            }
+        );
+
+        assert.strictEqual(result.mergeAiSummary.facts.classCount, 45);
+        assert.strictEqual(result.mergeAiSummary.contextLimited, true);
+        assert.deepStrictEqual(result.mergeAiSummary.contextCoverage, {
+            totalUnits: 45,
+            includedUnits: 40,
+            omittedUnits: 5
+        });
+    });
+
+    await run('more than 40 LWC bundles keep full authoritative counts', async () => {
+        clearLwcSessions();
+        aiCalls = 0;
+        const sha = '8'.repeat(40);
+        const bundles = makeLwcBundles(45);
+        const inventory = inventoryForBundles(bundles).map((entry) => ({
+            ...entry,
+            changeStatus: 'modified'
+        }));
+
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            bundles,
+            publication: {
+                publicationId: 'pub-bundles',
+                publishState: LWC_PUBLISH_STATE.PUBLISHED,
+                revertState: LWC_REVERT_STATE.NOT_REVERTED,
+                publishedCommitSha: sha,
+                observedRemoteHeadSha: sha,
+                reconciliation: { currentPathsVerified: true },
+                pathInventory: inventory
+            }
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'LWC',
+                scope: 'OVERALL',
+                sessionId: session.lwcMergeSessionId,
+                commitSha: sha
+            },
+            {
+                generateText: mockGenerateText(),
+                readLwcPublishedFileBytes: async () => Buffer.from('export default class X {}\n')
+            }
+        );
+
+        assert.strictEqual(result.mergeAiSummary.facts.bundleCount, 45);
+        assert.deepStrictEqual(result.mergeAiSummary.contextCoverage, {
+            totalUnits: 45,
+            includedUnits: 40,
+            omittedUnits: 5
+        });
+    });
+
+    await run('prompt-budget reduction discloses contextLimited', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const commit = '9'.repeat(40);
+        const names = Array.from({ length: 12 }, (_, index) => `Big${index}`);
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            publish: {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: commit,
+                publishedClasses: makeApexPublishedEntries(names)
+            },
+            classes: makeApexClassUnits(names, 0)
+        });
+
+        const heavy = 'x'.repeat(5_000);
+        // Original prompt with Git excerpts far exceeds 9_500 chars; after excerpt removal
+        // the mandatory unit digest JSON is ~8.9k — budget must sit between those sizes.
+        const maxPromptChars = 9_500;
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'OVERALL',
+                sessionId: session.mergeSessionId,
+                commitSha: commit
+            },
+            {
+                generateText: mockGenerateText(),
+                maxPromptChars,
+                readApexPublishedFileBytes: async () => Buffer.from(heavy, 'utf8')
+            }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.strictEqual(result.mergeAiSummary.facts.classCount, 12);
+        assert.strictEqual(result.mergeAiSummary.contextLimited, true);
+        assert.ok(
+            result.mergeAiSummary.contextLimitationReasons.includes(
+                'PROMPT_SIZE_EXCERPTS_OMITTED'
+            )
+        );
+        assert.deepStrictEqual(result.mergeAiSummary.contextCoverage, {
+            totalUnits: 12,
+            includedUnits: 12,
+            omittedUnits: 0
+        });
+    });
+
+    await run('context preparation timeout does not invoke AI', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const commit = 'a'.repeat(40);
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            publish: {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: commit,
+                publishedClasses: makeApexPublishedEntries(['Slow'])
+            },
+            classes: makeApexClassUnits(['Slow'], 0)
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'CLASS',
+                metadataName: 'Slow',
+                sessionId: session.mergeSessionId,
+                commitSha: commit
+            },
+            {
+                generateText: mockGenerateText(),
+                contextPrepTimeoutMs: 25,
+                readApexPublishedFileBytes: async () => {
+                    await delay(200);
+                    return Buffer.from('public class Slow {}');
+                }
+            }
+        );
+
+        assert.strictEqual(result.success, false);
+        assert.strictEqual(
+            result.mergeAiSummary.errorCode,
+            MERGE_AI_SUMMARY_ERROR.CONTEXT_PREP_TIMEOUT
+        );
+        assert.strictEqual(aiCalls, 0);
+    });
+
+    await run('AI execution timeout returns AI_TIMEOUT', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const commit = 'b'.repeat(40);
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            repoUrl: 'https://github.com/example/approved.git',
+            sourceBranch: 'Gym',
+            destinationBranch: 'main',
+            publish: {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: commit,
+                publishedClasses: makeApexPublishedEntries(['Foo'])
+            },
+            classes: makeApexClassUnits(['Foo'], 0)
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'CLASS',
+                metadataName: 'Foo',
+                sessionId: session.mergeSessionId,
+                commitSha: commit
+            },
+            {
+                readApexPublishedFileBytes: async () =>
+                    Buffer.from('public class Foo { void run(){} }'),
+                generateText: (prompt, options) => {
+                    aiCalls += 1;
+                    return generateAiText(prompt, {
+                        ...options,
+                        client: {
+                            models: {
+                                generateContent: () =>
+                                    new Promise((resolve) => {
+                                        setTimeout(
+                                            () =>
+                                                resolve({
+                                                    text: 'Executive Summary:\nLate'
+                                                }),
+                                            500
+                                        );
+                                    })
+                            }
+                        }
+                    });
+                },
+                aiTimeoutMs: 30,
+                overallRequestTimeoutMs: 120_000
+            }
+        );
+
+        assert.strictEqual(result.success, false);
+        assert.strictEqual(result.mergeAiSummary.errorCode, MERGE_AI_SUMMARY_ERROR.AI_TIMEOUT);
+        assert.strictEqual(aiCalls, 1);
+        assert.strictEqual(result.mergeAiSummary.generated, false);
+    });
+
+    await run('merge summary Gemini 429 uses opt-in classification', async () => {
+        clearApexSessions();
+        aiCalls = 0;
+        const commit = 'c'.repeat(40);
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            publish: {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: commit,
+                publishedClasses: []
+            },
+            classes: []
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'OVERALL',
+                sessionId: session.mergeSessionId,
+                commitSha: commit
+            },
+            {
+                generateText: (prompt, options) =>
+                    generateAiText(prompt, {
+                        ...options,
+                        client: {
+                            models: {
+                                generateContent: async () => {
+                                    const error = new Error('429 rate limit');
+                                    error.status = 429;
+                                    throw error;
+                                }
+                            }
+                        }
+                    })
+            }
+        );
+
+        assert.strictEqual(result.success, false);
+        assert.strictEqual(
+            result.mergeAiSummary.errorCode,
+            MERGE_AI_SUMMARY_ERROR.AI_RATE_LIMITED
+        );
+    });
+
+    await run('Gemini 503 retry remains bounded', async () => {
+        let attempts = 0;
+        const original = console.error;
+        console.error = () => {};
+
+        try {
+            await assert.rejects(
+                () =>
+                    generateWithGeminiRetry('prompt', {
+                        client: {
+                            models: {
+                                generateContent: async () => {
+                                    attempts += 1;
+                                    throw new Error('503 Service Unavailable');
+                                }
+                            }
+                        }
+                    }),
+                /503/
+            );
+            assert.strictEqual(attempts, 3);
+        } finally {
+            console.error = original;
+        }
+    });
+
+    resetApexOrg();
+    resetLwcOrg();
+    console.log(`merge AI summary tests: ${pass} passed, ${fail} failed`);
+}
+
+main();

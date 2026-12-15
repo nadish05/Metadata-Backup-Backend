@@ -424,8 +424,38 @@ async function performApexPublishedFileReview(session, request = {}) {
     });
 }
 
+async function readLwcPublishedFileBytes(session, commitSha, relativePath) {
+    assertLwcRepositoryWriteAuthorized({ session });
+    const normalized = assertSafeRelativePath(relativePath);
+
+    return withLwcMergeRepository(session.repoUrl, async ({ repoPath }) => {
+        const atCommit = await readTreeEntryAtRef(repoPath, commitSha, normalized);
+
+        if (!atCommit.exists) {
+            return null;
+        }
+
+        return readGitBlobBytes(repoPath, atCommit.gitBlobId);
+    });
+}
+
+async function readApexPublishedFileBytes(session, commitSha, relativePath) {
+    return withFetchedRepository(session.repoUrl, async ({ repoPath }) => {
+        try {
+            return await apexGitShowBytes(repoPath, commitSha, relativePath);
+        } catch {
+            return null;
+        }
+    });
+}
+
 module.exports = {
     REVIEW_MODE,
     performLwcPublishedFileReview,
-    performApexPublishedFileReview
+    performApexPublishedFileReview,
+    resolveLwcReviewCommit,
+    resolveApexReviewCommit,
+    mapInventoryRowToReviewEntry,
+    readLwcPublishedFileBytes,
+    readApexPublishedFileBytes
 };

@@ -5,6 +5,7 @@ const {
     generateComparisonSummary,
     explainDiff
 } = require('../controllers/ai.controller');
+const { postMergeAiSummary } = require('../controllers/aiMergeSummary.controller');
 
 router.post(
     '/comparison-summary',
@@ -15,5 +16,7 @@ router.post(
     '/explain-diff',
     explainDiff
 );
+
+router.post('/merge-summary', postMergeAiSummary);
 
 module.exports = router;
