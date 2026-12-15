@@ -25,6 +25,14 @@ const {
     MERGE_AI_SUMMARY_ERROR,
     MergeAiSummaryError
 } = require('./mergeAiSummary.errors');
+const {
+    buildChangeFocusedExcerpt,
+    buildPromptSideFromChangeFocus,
+    recordExcerptLimits,
+    apexMethodPriorityHints,
+    buildBundleRelationshipHints,
+    perClassExcerptBudget
+} = require('./mergeAiSummary.changeFocus');
 
 const METHOD_MERGE_MODE = 'METHOD';
 
@@ -96,7 +104,7 @@ function truncateText(value, maxChars) {
     };
 }
 
-function sideToPromptSide(side, maxChars, limits) {
+function sideToPromptSide(side, maxChars, limits, comparisonTexts = null, options = {}) {
     if (!side) {
         return { availability: CONTENT_AVAILABILITY.OMITTED };
     }
@@ -109,21 +117,71 @@ function sideToPromptSide(side, maxChars, limits) {
         };
     }
 
-    const excerpt = truncateText(side.text, maxChars);
+    if (!comparisonTexts) {
+        const excerpt = truncateText(side.text, maxChars);
 
-    if (excerpt.truncated) {
-        limits.contextLimited = true;
-        limits.truncatedSections.push('code_excerpt');
+        if (excerpt.truncated) {
+            limits.contextLimited = true;
+            limits.truncatedSections.push('code_excerpt');
+        }
+
+        return {
+            availability: side.availability,
+            encoding: side.encoding || 'utf-8',
+            excerpt: excerpt.text,
+            excerptMode: excerpt.truncated ? 'PREFIX_TRUNCATED' : 'COMPLETE',
+            byteLength: side.byteLength ?? null,
+            sha256: side.sha256 ?? null,
+            truncated: excerpt.truncated
+        };
     }
 
+    return buildPromptSideFromChangeFocus(
+        { ...side, availability: CONTENT_AVAILABILITY.PRESENT },
+        maxChars,
+        limits,
+        comparisonTexts,
+        options
+    );
+}
+
+function buildLwcComparisonTexts(preview) {
+    const readSideText = (side) =>
+        side?.availability === CONTENT_AVAILABILITY.PRESENT ? side.text : null;
+
     return {
-        availability: side.availability,
-        encoding: side.encoding || 'utf-8',
-        excerpt: excerpt.text,
-        byteLength: side.byteLength ?? null,
-        sha256: side.sha256 ?? null,
-        truncated: excerpt.truncated
+        sourceText: readSideText(preview.source),
+        destinationText: readSideText(preview.destination),
+        proposedText:
+            preview.proposed?.availability === CONTENT_AVAILABILITY.DELETED
+                ? ''
+                : readSideText(preview.proposed)
     };
+}
+
+function lwcMethodPriorityHints(file) {
+    const hints = [];
+    const preview = file?.methodMergePreview;
+
+    if (!preview) {
+        return hints;
+    }
+
+    for (const method of preview.methods || []) {
+        const key = method.methodKey || method.name;
+
+        if (key) {
+            hints.push(key);
+        }
+    }
+
+    for (const unresolved of preview.unresolvedMethods || []) {
+        if (unresolved?.methodKey) {
+            hints.push(unresolved.methodKey);
+        }
+    }
+
+    return hints;
 }
 
 function summarizeMethodMergePreview(preview) {
@@ -218,6 +276,9 @@ async function loadLwcFilePreview(session, bundle, relativePath, limits) {
     });
 
     const maxChars = limits.maxFileExcerptChars;
+    const comparisonTexts = buildLwcComparisonTexts(preview);
+    const priorityHints = lwcMethodPriorityHints(file);
+    const sectionPrefix = `${bundle.bundleIdentity}:${preview.relativePath}`;
 
     return {
         file,
@@ -229,10 +290,36 @@ async function loadLwcFilePreview(session, bundle, relativePath, limits) {
             resolutionStatus: preview.resolutionStatus,
             proposedAction: file.proposedAction || null,
             methodMerge: summarizeMethodMergePreview(file.methodMergePreview),
-            base: sideToPromptSide(preview.base, maxChars, limits),
-            source: sideToPromptSide(preview.source, maxChars, limits),
-            destination: sideToPromptSide(preview.destination, maxChars, limits),
-            proposed: sideToPromptSide(preview.proposed, maxChars, limits)
+            base: sideToPromptSide(preview.base, maxChars, limits, comparisonTexts, {
+                sideRole: 'PROPOSED',
+                sectionKey: `${sectionPrefix}:base`
+            }),
+            source: sideToPromptSide(preview.source, maxChars, limits, comparisonTexts, {
+                sideRole: 'SOURCE',
+                priorityHints,
+                sectionKey: `${sectionPrefix}:source`
+            }),
+            destination: sideToPromptSide(
+                preview.destination,
+                maxChars,
+                limits,
+                comparisonTexts,
+                {
+                    sideRole: 'DESTINATION',
+                    priorityHints,
+                    sectionKey: `${sectionPrefix}:destination`
+                }
+            ),
+            proposed: sideToPromptSide(preview.proposed, maxChars, limits, comparisonTexts, {
+                sideRole: 'PROPOSED',
+                priorityHints,
+                sectionKey: `${sectionPrefix}:proposed`
+            }),
+            comparisonBaselines: {
+                addedOrRemovedVsSource: preview.source?.availability === CONTENT_AVAILABILITY.ABSENT,
+                addedOrRemovedVsDestination:
+                    preview.destination?.availability === CONTENT_AVAILABILITY.ABSENT
+            }
         }
     };
 }
@@ -263,6 +350,10 @@ async function buildLwcProposedFileContext(session, request, limits) {
         );
     }
 
+    const relationshipHints = buildBundleRelationshipHints(request.bundleIdentity, [
+        fileContent
+    ]);
+
     return {
         eligibleUnitCount: 1,
         facts: {
@@ -280,6 +371,7 @@ async function buildLwcProposedFileContext(session, request, limits) {
             contentRevision: session.revision,
             previewIdentity: session.previewIdentity || null,
             fileAnalysis: fileContent,
+            bundleRelationshipHints: relationshipHints,
             contextNotes: limits
         }
     };
@@ -313,19 +405,15 @@ async function buildLwcProposedBundleContext(session, request, limits, budgets) 
             }
 
             if (isFileUnresolved(file)) {
-                if (
-                    request.scope === 'BUNDLE' ||
-                    (request.scope === 'OVERALL' && fileContexts.length === 0)
-                ) {
-                    throw new MergeAiSummaryError(
-                        MERGE_AI_SUMMARY_ERROR.PROPOSED_UNAVAILABLE,
-                        'Bundle still has unresolved merge decisions.',
-                        { bundleIdentity: bundle.bundleIdentity },
-                        422
-                    );
-                }
-
-                continue;
+                throw new MergeAiSummaryError(
+                    MERGE_AI_SUMMARY_ERROR.PROPOSED_UNAVAILABLE,
+                    'Requested merge scope still has unresolved merge decisions.',
+                    {
+                        bundleIdentity: bundle.bundleIdentity,
+                        relativePath: file.relativePath
+                    },
+                    422
+                );
             }
 
             try {
@@ -346,16 +434,48 @@ async function buildLwcProposedBundleContext(session, request, limits, budgets) 
         }
     }
 
-    const metadataOnly = (bundles[0]?.preview?.files || [])
-        .filter((file) => !isChangedLwcFile(file))
-        .map((file) => ({
-            relativePath: file.relativePath,
-            changeClassification: file.changeClassification,
-            resolutionStatus: file.resolutionStatus,
-            metadataOnly: true
-        }));
+    const metadataOnly = [];
+
+    for (const bundle of bundles) {
+        for (const file of bundle.preview?.files || []) {
+            if (isChangedLwcFile(file)) {
+                continue;
+            }
+
+            metadataOnly.push({
+                bundleIdentity: bundle.bundleIdentity,
+                relativePath: file.relativePath,
+                changeClassification: file.changeClassification,
+                resolutionStatus: file.resolutionStatus,
+                metadataOnly: true
+            });
+        }
+    }
+
+    metadataOnly.sort((left, right) => {
+        const byBundle = String(left.bundleIdentity).localeCompare(
+            String(right.bundleIdentity)
+        );
+
+        if (byBundle !== 0) {
+            return byBundle;
+        }
+
+        return String(left.relativePath).localeCompare(String(right.relativePath));
+    });
 
     const stats = aggregateLwcBundleStatistics(bundles);
+    const relationshipHintsByBundle = {};
+
+    for (const bundle of bundles) {
+        const contexts = fileContexts.filter(
+            (entry) => entry.bundleIdentity === bundle.bundleIdentity
+        );
+        relationshipHintsByBundle[bundle.bundleIdentity] = buildBundleRelationshipHints(
+            bundle.bundleIdentity,
+            contexts
+        );
+    }
 
     return {
         eligibleUnitCount:
@@ -376,12 +496,13 @@ async function buildLwcProposedBundleContext(session, request, limits, budgets) 
             previewIdentity: session.previewIdentity || null,
             changedFileContexts: fileContexts,
             unchangedFiles: metadataOnly,
+            bundleRelationshipHints: relationshipHintsByBundle,
             contextNotes: limits
         }
     };
 }
 
-async function loadApexSideExcerpt(session, commitSha, filePath, limits, readBytes) {
+async function loadApexSideExcerpt(session, commitSha, filePath, limits, readBytes, excerptContext = {}) {
     if (!commitSha || !filePath) {
         return null;
     }
@@ -393,19 +514,42 @@ async function loadApexSideExcerpt(session, commitSha, filePath, limits, readByt
         return null;
     }
 
-    const excerpt = truncateText(bytes.toString('utf8'), limits.maxClassExcerptChars);
+    const fullText = bytes.toString('utf8');
+    const focused = buildChangeFocusedExcerpt({
+        text: fullText,
+        maxChars: limits.maxClassExcerptChars,
+        sourceText: excerptContext.sourceText ?? null,
+        destinationText: excerptContext.destinationText ?? null,
+        proposedText: excerptContext.proposedText ?? fullText,
+        priorityHints: excerptContext.priorityHints || [],
+        sideRole: excerptContext.sideRole || 'SOURCE'
+    });
 
-    if (excerpt.truncated) {
-        limits.contextLimited = true;
-        limits.truncatedSections.push(filePath);
-    }
+    recordExcerptLimits(limits, focused, filePath);
 
     return {
         commitSha,
         relativePath: filePath,
-        excerpt: excerpt.text,
-        truncated: excerpt.truncated
+        excerpt: focused.excerpt,
+        excerptMode: focused.excerptMode,
+        truncated: focused.truncated,
+        comparisons: focused.comparisons,
+        changeRegions: focused.changeRegions
     };
+}
+
+async function readApexGitFileText(session, commitSha, filePath, readBytes) {
+    if (!commitSha || !filePath) {
+        return null;
+    }
+
+    const bytes = await readBytes(session, commitSha, filePath);
+
+    if (!bytes) {
+        return null;
+    }
+
+    return bytes.toString('utf8');
 }
 
 function assertApexUnitProposedEligible(unit) {
@@ -448,25 +592,88 @@ async function buildApexClassContextBlock(session, unit, limits, readApexBytes) 
 
     const sourceSha = session.gitPins?.sourceHeadSha;
     const destinationSha = session.gitPins?.destinationHeadSha;
-    const paths = [unit.filePath, unit.metaXmlPath].filter(Boolean);
+    const conflictSummaries = buildMethodConflictSummariesAll(
+        unit.metadataName,
+        unit.methodMerge || {}
+    );
+    const priorityHints = [
+        ...apexMethodPriorityHints(unit),
+        ...conflictSummaries
+            .map((entry) => entry.methodKey || entry.artifact)
+            .filter(Boolean)
+    ];
+    const proposedClsText = unit.artifacts?.cls?.content || '';
+    const proposedMetaText = unit.artifacts?.metaXml?.content || '';
+
+    const sourceClsText = await readApexGitFileText(
+        session,
+        sourceSha,
+        unit.filePath,
+        readApexBytes
+    );
+    const destinationClsText = await readApexGitFileText(
+        session,
+        destinationSha,
+        unit.filePath,
+        readApexBytes
+    );
+    const sourceMetaText = await readApexGitFileText(
+        session,
+        sourceSha,
+        unit.metaXmlPath,
+        readApexBytes
+    );
+    const destinationMetaText = await readApexGitFileText(
+        session,
+        destinationSha,
+        unit.metaXmlPath,
+        readApexBytes
+    );
+
+    if (!sourceClsText || !destinationClsText) {
+        limits.gitReadFailures += 1;
+    }
 
     const sourceExcerpts = [];
     const destinationExcerpts = [];
+    const paths = [
+        {
+            path: unit.filePath,
+            proposedText: proposedClsText,
+            sourceText: sourceClsText,
+            destinationText: destinationClsText
+        },
+        {
+            path: unit.metaXmlPath,
+            proposedText: proposedMetaText,
+            sourceText: sourceMetaText,
+            destinationText: destinationMetaText
+        }
+    ].filter((entry) => entry.path);
 
-    for (const filePath of paths) {
+    for (const entry of paths) {
+        const excerptContext = {
+            proposedText: entry.proposedText,
+            sourceText: entry.sourceText,
+            destinationText: entry.destinationText,
+            priorityHints
+        };
+
         const source = await loadApexSideExcerpt(
             session,
             sourceSha,
-            filePath,
+            entry.path,
             limits,
-            readApexBytes
+            readApexBytes,
+            { ...excerptContext, sideRole: 'SOURCE' }
         );
         const destination = await loadApexSideExcerpt(
             session,
             destinationSha,
-            filePath,
+            entry.path,
             limits,
-            readApexBytes
+            readApexBytes,
+            { ...excerptContext, sideRole: 'DESTINATION' }
         );
 
         if (source) {
@@ -478,18 +685,27 @@ async function buildApexClassContextBlock(session, unit, limits, readApexBytes) 
         }
     }
 
-    const proposedCls = truncateText(
-        unit.artifacts?.cls?.content || '',
-        limits.maxClassExcerptChars
-    );
-    const proposedMeta = truncateText(
-        unit.artifacts?.metaXml?.content || '',
-        limits.maxClassExcerptChars
-    );
+    const focusedCls = buildChangeFocusedExcerpt({
+        text: proposedClsText,
+        maxChars: limits.maxClassExcerptChars,
+        sourceText: sourceClsText,
+        destinationText: destinationClsText,
+        proposedText: proposedClsText,
+        priorityHints,
+        sideRole: 'PROPOSED'
+    });
+    const focusedMeta = buildChangeFocusedExcerpt({
+        text: proposedMetaText,
+        maxChars: limits.maxClassExcerptChars,
+        sourceText: sourceMetaText,
+        destinationText: destinationMetaText,
+        proposedText: proposedMetaText,
+        priorityHints,
+        sideRole: 'PROPOSED'
+    });
 
-    if (proposedCls.truncated || proposedMeta.truncated) {
-        limits.contextLimited = true;
-    }
+    recordExcerptLimits(limits, focusedCls, `${unit.metadataName}:proposed.cls`);
+    recordExcerptLimits(limits, focusedMeta, `${unit.metadataName}:proposed.metaXml`);
 
     const digest = {
         metadataName: unit.metadataName,
@@ -497,8 +713,18 @@ async function buildApexClassContextBlock(session, unit, limits, readApexBytes) 
         mergeMode: unit.mergeMode || 'FULL',
         conflictState: unit.conflictState,
         proposed: {
-            cls: proposedCls.text,
-            metaXml: proposedMeta.text
+            cls: focusedCls.excerpt,
+            clsExcerptMode: focusedCls.excerptMode,
+            metaXml: focusedMeta.excerpt,
+            metaXmlExcerptMode: focusedMeta.excerptMode,
+            comparisons: {
+                cls: focusedCls.comparisons,
+                metaXml: focusedMeta.comparisons
+            },
+            changeRegions: {
+                cls: focusedCls.changeRegions,
+                metaXml: focusedMeta.changeRegions
+            }
         },
         sourceGitExcerpts: sourceExcerpts,
         destinationGitExcerpts: destinationExcerpts
@@ -571,6 +797,10 @@ async function buildApexProposedContext(session, request, limits, readApexBytes,
     }
 
     const classContexts = [];
+    const perClassBudget = perClassExcerptBudget(
+        contextUnits.length,
+        limits.maxClassExcerptChars
+    );
 
     for (const unit of contextUnits) {
         if (budgets?.isContextPrepExpired?.()) {
@@ -582,9 +812,19 @@ async function buildApexProposedContext(session, request, limits, readApexBytes,
             );
         }
 
+        const unitLimits = {
+            ...limits,
+            maxClassExcerptChars: perClassBudget
+        };
+
         classContexts.push(
-            await buildApexClassContextBlock(session, unit, limits, readApexBytes)
+            await buildApexClassContextBlock(session, unit, unitLimits, readApexBytes)
         );
+    }
+
+    if (contextUnits.length > 1 && perClassBudget < limits.maxClassExcerptChars) {
+        limits.contextLimited = true;
+        limits.truncatedSections.push('apex_overall_per_class_budget');
     }
 
     const resolvedConflictCount = units.reduce((sum, unit) => {

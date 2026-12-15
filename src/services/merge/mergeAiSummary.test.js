@@ -9,9 +9,15 @@ const { execFileSync } = require('child_process');
 const {
     generateMergeAiSummary,
     normalizeRequest,
+    buildMergeAiPrompt,
     MERGE_KIND,
     ANALYSIS_TARGET,
-    SUMMARY_SCOPE
+    SUMMARY_SCOPE,
+    applyPromptBudget,
+    MAX_OVERALL_UNITS,
+    MAX_PROMPT_CHARS,
+    MAX_CLASS_EXCERPT_CHARS,
+    MAX_PROMPT_SHRINK_PASSES
 } = require('./mergeAiSummary.service');
 const { CHANGE_CLASSIFICATION } = require('../lwcMerge/lwcMergeInventory.service');
 const { RESOLUTION_STATUS } = require('../lwcMerge/lwcMergeFile.service');
@@ -22,7 +28,13 @@ const {
     createSessionRecord: createApexSession,
     updateSession: updateApexSession
 } = require('../apexMerge/mergeSession.store');
-const { clearAllSessions: clearLwcSessions, createSessionRecord: createLwcSession, sealSession } = require('../lwcMerge/lwcMergeSession.store');
+const {
+    clearAllSessions: clearLwcSessions,
+    createSessionRecord: createLwcSession,
+    sealSession,
+    purgeSession: purgeLwcSession
+} = require('../lwcMerge/lwcMergeSession.store');
+const { purgeSession: purgeApexSession } = require('../apexMerge/mergeSession.store');
 const { PUBLISH_STATE } = require('../apexMerge/apexMergePublish.service');
 const { LWC_PUBLISH_STATE, LWC_REVERT_STATE } = require('../lwcMerge/lwcMergePublish.state');
 const {
@@ -91,7 +103,7 @@ function makeApexPublishedEntries(names) {
     }));
 }
 
-function makeApexClassUnits(names, conflictCount = 1) {
+function makeApexClassUnits(names, conflictCount = 1, options = {}) {
     return names.map((metadataName) => ({
         metadataName,
         filePath: `force-app/main/default/classes/${metadataName}.cls`,
@@ -100,12 +112,19 @@ function makeApexClassUnits(names, conflictCount = 1) {
         conflictState: 'RESOLVED',
         methodMerge: {
             methods: [{ methodKey: 'run', status: 'RESOLVED', chosenFrom: 'SOURCE' }],
-            methodResolutions: [],
-            conflictCount
+            methodResolutions: options.methodResolutions ?? [
+                { methodKey: 'run', side: 'SOURCE' }
+            ],
+            conflictCount,
+            resolved: options.resolved !== undefined ? options.resolved : true,
+            compositionReady:
+                options.compositionReady !== undefined ? options.compositionReady : true
         },
         artifacts: {
             cls: {
-                content: `public class ${metadataName} { /* session artifact */ }`,
+                content:
+                    options.clsContent ||
+                    `public class ${metadataName} { /* session artifact */ }`,
                 conflict: false
             },
             metaXml: { content: '<ApexClass/>', conflict: false }
@@ -912,7 +931,20 @@ async function main() {
                 publishedCommitSha: commit,
                 publishedClasses: makeApexPublishedEntries(names)
             },
-            classes: makeApexClassUnits(names, 0)
+            classes: names.map((metadataName) => ({
+                metadataName,
+                filePath: `force-app/main/default/classes/${metadataName}.cls`,
+                metaXmlPath: `force-app/main/default/classes/${metadataName}.cls-meta.xml`,
+                mergeMode: 'FULL',
+                conflictState: 'RESOLVED',
+                artifacts: {
+                    cls: {
+                        content: `public class ${metadataName} { /* digest */ }`,
+                        conflict: false
+                    },
+                    metaXml: { content: '<ApexClass/>', conflict: false }
+                }
+            }))
         });
 
         const heavy = 'x'.repeat(5_000);
@@ -1353,6 +1385,874 @@ async function main() {
                 ),
             (error) => error.code === MERGE_AI_SUMMARY_ERROR.PROPOSED_OBSOLETE
         );
+    });
+
+    await run('PROPOSED Apex OVERALL coverage reports omitted classes', async () => {
+        clearApexSessions();
+        const classTotal = MAX_OVERALL_UNITS + 15;
+        const names = Array.from({ length: classTotal }, (_, i) => `Class${i}`);
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            classes: makeApexClassUnits(names, 0, { compositionReady: true, resolved: true })
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'OVERALL',
+                target: 'PROPOSED',
+                sessionId: session.mergeSessionId
+            },
+            {
+                generateText: mockGenerateText('Executive Summary:\nCap test'),
+                readApexPublishedFileBytes: async () => null
+            }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.strictEqual(result.mergeAiSummary.contextCoverage.totalUnits, classTotal);
+        assert.strictEqual(result.mergeAiSummary.contextCoverage.includedUnits, MAX_OVERALL_UNITS);
+        assert.strictEqual(result.mergeAiSummary.contextCoverage.omittedUnits, 15);
+        assert.strictEqual(result.mergeAiSummary.contextLimited, true);
+        assert.ok(
+            result.mergeAiSummary.contextLimitationReasons.includes('UNIT_CONTEXT_CAPPED')
+        );
+    });
+
+    await run('LWC PROPOSED OVERALL unchanged metadata from every bundle', async () => {
+        clearLwcSessions();
+        const relA = 'force-app/main/default/lwc/alpha/alpha.html';
+        const relB = 'force-app/main/default/lwc/beta/beta.html';
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            revision: 4,
+            previewIdentity: 'pv-overall-unchanged',
+            bundles: [
+                {
+                    bundleIdentity: 'alpha',
+                    metadataName: 'alpha',
+                    bundleDirectory: 'force-app/main/default/lwc/alpha',
+                    inventory: { files: [{ relativePath: relA }] },
+                    preview: {
+                        files: [
+                            {
+                                relativePath: relA,
+                                fileType: 'HTML',
+                                changeClassification: CHANGE_CLASSIFICATION.UNCHANGED,
+                                resolutionStatus: RESOLUTION_STATUS.AUTO_RESOLVED
+                            }
+                        ],
+                        summary: {}
+                    }
+                },
+                {
+                    bundleIdentity: 'beta',
+                    metadataName: 'beta',
+                    bundleDirectory: 'force-app/main/default/lwc/beta',
+                    inventory: { files: [{ relativePath: relB }] },
+                    preview: {
+                        files: [
+                            {
+                                relativePath: relB,
+                                fileType: 'HTML',
+                                changeClassification: CHANGE_CLASSIFICATION.UNCHANGED,
+                                resolutionStatus: RESOLUTION_STATUS.AUTO_RESOLVED
+                            }
+                        ],
+                        summary: {}
+                    }
+                }
+            ]
+        });
+
+        let capturedPrompt = '';
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'LWC',
+                scope: 'OVERALL',
+                target: 'PROPOSED',
+                sessionId: session.lwcMergeSessionId,
+                expectedRevision: 4
+            },
+            {
+                generateText: async (prompt) => {
+                    capturedPrompt = prompt;
+                    return {
+                        text: 'Executive Summary:\nOverall unchanged',
+                        provider: 'gemini'
+                    };
+                }
+            }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.strictEqual(result.mergeAiSummary.contextCoverage.includedUnits, 2);
+        assert.ok(capturedPrompt.includes('"bundleIdentity": "alpha"'));
+        assert.ok(capturedPrompt.includes('"bundleIdentity": "beta"'));
+        assert.ok(capturedPrompt.includes(relA));
+        assert.ok(capturedPrompt.includes(relB));
+    });
+
+    await run('LWC PROPOSED OVERALL rejects unresolved file in later bundle', async () => {
+        clearLwcSessions();
+        const relOk = 'force-app/main/default/lwc/one/one.js';
+        const relBad = 'force-app/main/default/lwc/two/two.js';
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            revision: 7,
+            bundles: [
+                {
+                    bundleIdentity: 'one',
+                    metadataName: 'one',
+                    bundleDirectory: 'force-app/main/default/lwc/one',
+                    inventory: { files: [{ relativePath: relOk }] },
+                    proposedByteStore: new Map([[relOk, Buffer.from('ok')]]),
+                    preview: {
+                        files: [
+                            {
+                                relativePath: relOk,
+                                fileType: 'JS',
+                                changeClassification: CHANGE_CLASSIFICATION.SOURCE_MODIFIED,
+                                resolutionStatus: RESOLUTION_STATUS.AUTO_RESOLVED,
+                                proposedAction: 'MODIFY',
+                                result: { sha256: 'a'.repeat(64) }
+                            }
+                        ],
+                        summary: {}
+                    }
+                },
+                {
+                    bundleIdentity: 'two',
+                    metadataName: 'two',
+                    bundleDirectory: 'force-app/main/default/lwc/two',
+                    inventory: { files: [{ relativePath: relBad }] },
+                    preview: {
+                        files: [
+                            {
+                                relativePath: relBad,
+                                fileType: 'JS',
+                                changeClassification:
+                                    CHANGE_CLASSIFICATION.BOTH_MODIFIED_DIFFERENTLY,
+                                resolutionStatus: RESOLUTION_STATUS.UNRESOLVED_CONFLICT,
+                                proposedAction: 'MODIFY'
+                            }
+                        ],
+                        summary: {}
+                    }
+                }
+            ]
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody(),
+                        mergeKind: 'LWC',
+                        scope: 'OVERALL',
+                        target: 'PROPOSED',
+                        sessionId: session.lwcMergeSessionId,
+                        expectedRevision: 7
+                    },
+                    { generateText: mockGenerateText() }
+                ),
+            (error) =>
+                error.code === MERGE_AI_SUMMARY_ERROR.PROPOSED_UNAVAILABLE &&
+                error.details?.relativePath === relBad
+        );
+    });
+
+    await run('Apex PROPOSED CLASS obsolete when artifacts change during AI', async () => {
+        clearApexSessions();
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            classes: makeApexClassUnits(['StaleClass'])
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody(),
+                        mergeKind: 'APEX',
+                        scope: 'CLASS',
+                        target: 'PROPOSED',
+                        metadataName: 'StaleClass',
+                        sessionId: session.mergeSessionId
+                    },
+                    {
+                        generateText: async () => {
+                            const current = require('../apexMerge/mergeSession.store').getSession(
+                                session.mergeSessionId
+                            );
+                            const nextClasses = current.classes.map((unit) =>
+                                unit.metadataName === 'StaleClass'
+                                    ? {
+                                          ...unit,
+                                          artifacts: {
+                                              ...unit.artifacts,
+                                              cls: {
+                                                  ...unit.artifacts.cls,
+                                                  content:
+                                                      'public class StaleClass { void changed(){} }'
+                                              }
+                                          }
+                                      }
+                                    : unit
+                            );
+                            updateApexSession(session.mergeSessionId, { classes: nextClasses });
+                            return { text: 'Executive Summary:\nLate', provider: 'gemini' };
+                        },
+                        readApexPublishedFileBytes: async () => null
+                    }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.PROPOSED_OBSOLETE
+        );
+    });
+
+    await run('Apex PROPOSED OVERALL succeeds when content unchanged during AI', async () => {
+        clearApexSessions();
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            classes: makeApexClassUnits(['A', 'B'])
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'OVERALL',
+                target: 'PROPOSED',
+                sessionId: session.mergeSessionId
+            },
+            {
+                generateText: mockGenerateText('Executive Summary:\nOverall ok'),
+                readApexPublishedFileBytes: async () => null
+            }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.strictEqual(result.mergeAiSummary.contextCoverage.totalUnits, 2);
+        assert.strictEqual(result.mergeAiSummary.contextCoverage.includedUnits, 2);
+    });
+
+    await run('Apex PROPOSED obsolete when method resolutions change during AI', async () => {
+        clearApexSessions();
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            classes: makeApexClassUnits(['MethodClass'])
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody(),
+                        mergeKind: 'APEX',
+                        scope: 'CLASS',
+                        target: 'PROPOSED',
+                        metadataName: 'MethodClass',
+                        sessionId: session.mergeSessionId
+                    },
+                    {
+                        generateText: async () => {
+                            const current = require('../apexMerge/mergeSession.store').getSession(
+                                session.mergeSessionId
+                            );
+                            const nextClasses = current.classes.map((unit) => ({
+                                ...unit,
+                                methodMerge: {
+                                    ...unit.methodMerge,
+                                    methodResolutions: [{ methodKey: 'run', side: 'DESTINATION' }]
+                                }
+                            }));
+                            updateApexSession(session.mergeSessionId, { classes: nextClasses });
+                            return { text: 'Executive Summary:\nLate', provider: 'gemini' };
+                        },
+                        readApexPublishedFileBytes: async () => null
+                    }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.PROPOSED_OBSOLETE
+        );
+    });
+
+    await run('Apex PROPOSED obsolete when manifest integrity digest changes during AI', async () => {
+        clearApexSessions();
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            manifest: { integrityDigest: 'digest-before' },
+            classes: makeApexClassUnits(['ManifestClass'])
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody(),
+                        mergeKind: 'APEX',
+                        scope: 'CLASS',
+                        target: 'PROPOSED',
+                        metadataName: 'ManifestClass',
+                        sessionId: session.mergeSessionId
+                    },
+                    {
+                        generateText: async () => {
+                            updateApexSession(session.mergeSessionId, {
+                                manifest: { integrityDigest: 'digest-after' }
+                            });
+                            return { text: 'Executive Summary:\nLate', provider: 'gemini' };
+                        },
+                        readApexPublishedFileBytes: async () => null
+                    }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.PROPOSED_OBSOLETE
+        );
+    });
+
+    await run('Apex PROPOSED succeeds after legitimate artifact change on new request', async () => {
+        clearApexSessions();
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            classes: makeApexClassUnits(['RenewClass'])
+        });
+
+        await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'CLASS',
+                target: 'PROPOSED',
+                metadataName: 'RenewClass',
+                sessionId: session.mergeSessionId
+            },
+            {
+                generateText: mockGenerateText('Executive Summary:\nFirst'),
+                readApexPublishedFileBytes: async () => null
+            }
+        );
+
+        updateApexSession(session.mergeSessionId, {
+            classes: makeApexClassUnits(['RenewClass'], 0, {
+                clsContent: 'public class RenewClass { void updated(){} }'
+            })
+        });
+
+        const second = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'CLASS',
+                target: 'PROPOSED',
+                metadataName: 'RenewClass',
+                sessionId: session.mergeSessionId
+            },
+            {
+                generateText: mockGenerateText('Executive Summary:\nSecond'),
+                readApexPublishedFileBytes: async () => null
+            }
+        );
+
+        assert.strictEqual(second.success, true);
+        assert.ok(second.mergeAiSummary.contentFingerprint);
+    });
+
+    await run('Apex PROPOSED SESSION_UNAVAILABLE when session removed during AI', async () => {
+        clearApexSessions();
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            classes: makeApexClassUnits(['GoneClass'])
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody(),
+                        mergeKind: 'APEX',
+                        scope: 'CLASS',
+                        target: 'PROPOSED',
+                        metadataName: 'GoneClass',
+                        sessionId: session.mergeSessionId
+                    },
+                    {
+                        generateText: async () => {
+                            purgeApexSession(session.mergeSessionId);
+                            return { text: 'Executive Summary:\nLate', provider: 'gemini' };
+                        },
+                        readApexPublishedFileBytes: async () => null
+                    }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.SESSION_UNAVAILABLE
+        );
+    });
+
+    await run('LWC PROPOSED obsolete when previewIdentity changes during AI', async () => {
+        clearLwcSessions();
+        const rel = 'force-app/main/default/lwc/demo/demo.js';
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            revision: 9,
+            previewIdentity: 'identity-a',
+            bundles: [
+                {
+                    bundleIdentity: 'demo',
+                    metadataName: 'demo',
+                    bundleDirectory: 'force-app/main/default/lwc/demo',
+                    inventory: { files: [{ relativePath: rel }] },
+                    proposedByteStore: new Map([[rel, Buffer.from('x')]]),
+                    preview: {
+                        files: [
+                            {
+                                relativePath: rel,
+                                fileType: 'JS',
+                                changeClassification: CHANGE_CLASSIFICATION.SOURCE_MODIFIED,
+                                resolutionStatus: RESOLUTION_STATUS.AUTO_RESOLVED,
+                                proposedAction: 'MODIFY',
+                                result: { sha256: 'b'.repeat(64) }
+                            }
+                        ],
+                        summary: {}
+                    }
+                }
+            ]
+        });
+
+        await assert.rejects(
+            () =>
+                generateMergeAiSummary(
+                    {
+                        ...authBody(),
+                        mergeKind: 'LWC',
+                        scope: 'FILE',
+                        target: 'PROPOSED',
+                        sessionId: session.lwcMergeSessionId,
+                        bundleIdentity: 'demo',
+                        relativePath: rel,
+                        expectedRevision: 9
+                    },
+                    {
+                        generateText: async () => {
+                            updateLwcSession(session.lwcMergeSessionId, {
+                                previewIdentity: 'identity-b'
+                            });
+                            return { text: 'Executive Summary:\nLate', provider: 'gemini' };
+                        },
+                        loadLwcFilePreview: async (_s, _b, _p, file) => ({
+                            file,
+                            fileContent: {
+                                bundleIdentity: 'demo',
+                                relativePath: rel,
+                                proposed: { availability: 'PRESENT', excerpt: 'x' }
+                            }
+                        })
+                    }
+                ),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.PROPOSED_OBSOLETE
+        );
+    });
+
+    await run('LWC PROPOSED BUNDLE includes only selected bundle contexts', async () => {
+        clearLwcSessions();
+        const relA = 'force-app/main/default/lwc/pick/pick.js';
+        const relB = 'force-app/main/default/lwc/other/other.js';
+        const session = createLwcSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            revision: 2,
+            previewIdentity: 'bundle-scope',
+            bundles: [
+                {
+                    bundleIdentity: 'pick',
+                    metadataName: 'pick',
+                    bundleDirectory: 'force-app/main/default/lwc/pick',
+                    inventory: { files: [{ relativePath: relA }] },
+                    proposedByteStore: new Map([[relA, Buffer.from('pick')]]),
+                    preview: {
+                        files: [
+                            {
+                                relativePath: relA,
+                                fileType: 'JS',
+                                changeClassification: CHANGE_CLASSIFICATION.SOURCE_MODIFIED,
+                                resolutionStatus: RESOLUTION_STATUS.AUTO_RESOLVED,
+                                proposedAction: 'MODIFY',
+                                result: { sha256: 'c'.repeat(64) }
+                            }
+                        ],
+                        summary: {}
+                    }
+                },
+                {
+                    bundleIdentity: 'other',
+                    metadataName: 'other',
+                    bundleDirectory: 'force-app/main/default/lwc/other',
+                    inventory: { files: [{ relativePath: relB }] },
+                    proposedByteStore: new Map([[relB, Buffer.from('other')]]),
+                    preview: {
+                        files: [
+                            {
+                                relativePath: relB,
+                                fileType: 'JS',
+                                changeClassification: CHANGE_CLASSIFICATION.SOURCE_MODIFIED,
+                                resolutionStatus: RESOLUTION_STATUS.AUTO_RESOLVED,
+                                proposedAction: 'MODIFY',
+                                result: { sha256: 'd'.repeat(64) }
+                            }
+                        ],
+                        summary: {}
+                    }
+                }
+            ]
+        });
+
+        let prompt = '';
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'LWC',
+                scope: 'BUNDLE',
+                target: 'PROPOSED',
+                sessionId: session.lwcMergeSessionId,
+                bundleIdentity: 'pick',
+                expectedRevision: 2
+            },
+            {
+                generateText: async (p) => {
+                    prompt = p;
+                    return { text: 'Executive Summary:\nBundle', provider: 'gemini' };
+                },
+                loadLwcFilePreview: async (_s, bundle, path, file) => ({
+                    file,
+                    fileContent: {
+                        bundleIdentity: bundle.bundleIdentity,
+                        relativePath: path,
+                        fileType: 'JS',
+                        source: { availability: 'PRESENT', excerpt: `src-${bundle.bundleIdentity}` },
+                        destination: {
+                            availability: 'PRESENT',
+                            excerpt: `dst-${bundle.bundleIdentity}`
+                        },
+                        proposed: {
+                            availability: 'PRESENT',
+                            excerpt: `prop-${bundle.bundleIdentity}`
+                        }
+                    }
+                })
+            }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.strictEqual(result.mergeAiSummary.contextCoverage.includedUnits, 1);
+        assert.ok(prompt.includes(relA));
+        assert.ok(!prompt.includes(relB));
+    });
+
+    await run('Apex PROPOSED CLASS change-focused excerpt retains tail changes', async () => {
+        clearApexSessions();
+        const prefix = Array.from({ length: 180 }, (_, index) => `    // keep-${index}`).join('\n');
+        const proposedBody = `public class TailClass {\n${prefix}\n    Integer tailValue() { return 99; }\n}`;
+        const sourceBody = `public class TailClass {\n${prefix}\n    Integer tailValue() { return 1; }\n}`;
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            gitPins: {
+                sourceHeadSha: 's'.repeat(40),
+                destinationHeadSha: 'd'.repeat(40)
+            },
+            classes: makeApexClassUnits(['TailClass'], 0, {
+                clsContent: proposedBody
+            })
+        });
+
+        let capturedPrompt = '';
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'CLASS',
+                target: 'PROPOSED',
+                metadataName: 'TailClass',
+                sessionId: session.mergeSessionId
+            },
+            {
+                generateText: async (prompt) => {
+                    capturedPrompt = prompt;
+                    return { text: 'Executive Summary:\nTail', provider: 'gemini' };
+                },
+                readApexPublishedFileBytes: async (_session, _sha, filePath) => {
+                    if (String(filePath).endsWith('.cls')) {
+                        return Buffer.from(sourceBody, 'utf8');
+                    }
+
+                    return Buffer.from('<ApexClass/>', 'utf8');
+                }
+            }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.ok(capturedPrompt.includes('tailValue'));
+        assert.ok(capturedPrompt.includes('return 99'));
+        assert.ok(
+            result.mergeAiSummary.contextLimitationReasons.includes('CHANGE_FOCUSED_EXCERPTS') ||
+                capturedPrompt.includes('CHANGE_FOCUSED')
+        );
+    });
+
+    await run('Apex PROPOSED CLASS truncates large composed class excerpts', async () => {
+        clearApexSessions();
+        const hugeBody = 'x'.repeat(MAX_CLASS_EXCERPT_CHARS + 500);
+        const session = createApexSession({
+            ...authBody(),
+            ownerVerifiedOrgId: '00DTESTORG',
+            classes: makeApexClassUnits(['HugeClass'], 0, {
+                clsContent: `public class HugeClass {\n${hugeBody}\n}`
+            })
+        });
+
+        const result = await generateMergeAiSummary(
+            {
+                ...authBody(),
+                mergeKind: 'APEX',
+                scope: 'CLASS',
+                target: 'PROPOSED',
+                metadataName: 'HugeClass',
+                sessionId: session.mergeSessionId
+            },
+            {
+                generateText: mockGenerateText('Executive Summary:\nHuge'),
+                readApexPublishedFileBytes: async () => null
+            }
+        );
+
+        assert.strictEqual(result.success, true);
+        assert.strictEqual(result.mergeAiSummary.contextLimited, true);
+        assert.ok(
+            result.mergeAiSummary.contextLimitationReasons.includes('CODE_EXCERPT_TRUNCATED')
+        );
+    });
+
+    await run('applyPromptBudget throws CONTEXT_UNAVAILABLE when payload cannot shrink', () => {
+        const limits = {
+            contextLimited: false,
+            truncatedSections: [],
+            gitReadFailures: 0,
+            omittedUnits: 0
+        };
+        const payload = {
+            analysisTarget: 'PROPOSED',
+            mergeKind: 'APEX',
+            scope: 'CLASS',
+            classes: [
+                {
+                    metadataName: 'Tiny',
+                    proposed: { cls: 'public class Tiny {}', metaXml: '<ApexClass/>' }
+                }
+            ],
+            irreducibleRecordedFactsPad: 'z'.repeat(MAX_PROMPT_CHARS + 8_000),
+            contextNotes: limits
+        };
+
+        assert.throws(
+            () => applyPromptBudget(payload, limits, 1, 4_000),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.CONTEXT_UNAVAILABLE
+        );
+    });
+
+    await run('applyPromptBudget reduces oversized reducible Apex class payload', () => {
+        const limits = {
+            contextLimited: false,
+            truncatedSections: [],
+            gitReadFailures: 0,
+            omittedUnits: 0
+        };
+        const oversized = 'z'.repeat(MAX_PROMPT_CHARS + 8_000);
+        const payload = {
+            analysisTarget: 'PROPOSED',
+            mergeKind: 'APEX',
+            scope: 'CLASS',
+            classes: [
+                {
+                    metadataName: 'TooBig',
+                    proposed: { cls: oversized, metaXml: '' }
+                }
+            ],
+            contextNotes: limits
+        };
+
+        const result = applyPromptBudget(payload, limits, 1, MAX_PROMPT_CHARS);
+
+        assert.ok(result.prompt.length <= MAX_PROMPT_CHARS);
+        assert.ok(result.prompt.includes('TooBig'));
+        assert.ok(result.contextLimitationReasons.includes('PROMPT_SIZE_EXCERPTS_OMITTED'));
+    });
+
+    await run('applyPromptBudget shrink omits LWC source destination excerpts', () => {
+        const limits = {
+            contextLimited: false,
+            truncatedSections: [],
+            gitReadFailures: 0,
+            omittedUnits: 0
+        };
+        const filler = 'a'.repeat(12_000);
+        const payload = {
+            analysisTarget: 'PROPOSED',
+            mergeKind: 'LWC',
+            scope: 'BUNDLE',
+            bundleIdentity: 'demo',
+            changedFileContexts: [
+                {
+                    bundleIdentity: 'demo',
+                    relativePath: 'x.js',
+                    source: { excerpt: filler, availability: 'PRESENT' },
+                    destination: { excerpt: filler, availability: 'PRESENT' },
+                    proposed: { excerpt: 'final', availability: 'PRESENT' }
+                }
+            ],
+            contextNotes: limits
+        };
+
+        const { prompt, contextLimitationReasons, contextCoverage } = applyPromptBudget(
+            payload,
+            limits,
+            1,
+            6_000
+        );
+
+        assert.ok(prompt.includes('final'));
+        assert.ok(!prompt.includes(filler.slice(0, 40)));
+        assert.ok(contextLimitationReasons.includes('PROMPT_SIZE_EXCERPTS_OMITTED'));
+        assert.strictEqual(contextCoverage.includedUnits, 1);
+    });
+
+    await run('PROPOSED Apex OVERALL progressive shrink fits prompt budget', () => {
+        const classes = Array.from({ length: 40 }, (_, index) => ({
+            metadataName: `Class${index}`,
+            mergeMode: 'METHOD',
+            proposed: {
+                cls: `public class Class${index} { ${'x'.repeat(1800)} }`,
+                metaXml: '<ApexClass xmlns="http://soap.sforce.com/2006/04/metadata"/>',
+                clsExcerptMode: 'CHANGE_FOCUSED',
+                comparisons: { cls: { sourceVsProposed: 'DIFFERENT' } }
+            },
+            methodMerge: {
+                methods: Array.from({ length: 12 }, (_, m) => ({ methodKey: `m${m}` }))
+            }
+        }));
+        const limits = {
+            contextLimited: true,
+            truncatedSections: [],
+            gitReadFailures: 0,
+            omittedUnits: 15
+        };
+        const payload = {
+            analysisTarget: 'PROPOSED',
+            mergeKind: 'APEX',
+            scope: 'OVERALL',
+            classes,
+            contextNotes: limits
+        };
+
+        const result = applyPromptBudget(payload, limits, 55, MAX_PROMPT_CHARS);
+
+        assert.ok(result.prompt.length <= MAX_PROMPT_CHARS);
+        assert.ok(result.contextLimitationReasons.includes('PROMPT_SIZE_EXCERPTS_OMITTED'));
+        assert.ok(result.finalPayload.classes.every((entry) => entry.metadataName));
+        assert.ok(
+            result.finalPayload.classes.every(
+                (entry) => entry.methodMerge?.methodCount === 12 && !entry.methodMerge?.methods
+            )
+        );
+    });
+
+    await run('applyPromptBudget continues after plateau pass until budget fits', () => {
+        const limits = {
+            contextLimited: false,
+            truncatedSections: [],
+            gitReadFailures: 0,
+            omittedUnits: 0
+        };
+        const payload = {
+            analysisTarget: 'PROPOSED',
+            mergeKind: 'APEX',
+            scope: 'OVERALL',
+            classes: Array.from({ length: 40 }, (_, index) => ({
+                metadataName: `Plateau${index}`,
+                proposed: {
+                    cls: `${'y'.repeat(420)} // class ${index}`,
+                    metaXml:
+                        '<ApexClass xmlns="http://soap.sforce.com/2006/04/metadata"><apiVersion>60.0</apiVersion></ApexClass>',
+                    comparisons: { cls: { sourceVsProposed: 'DIFFERENT' } }
+                },
+                methodMerge: {
+                    methods: Array.from({ length: 8 }, (_, m) => ({ methodKey: `m${m}` }))
+                }
+            })),
+            contextNotes: limits
+        };
+
+        const result = applyPromptBudget(payload, limits, 55, MAX_PROMPT_CHARS);
+
+        assert.ok(result.prompt.length <= MAX_PROMPT_CHARS);
+        assert.ok((limits.promptShrinkPass || 0) >= 3);
+        assert.ok((limits.promptShrinkPass || 0) <= MAX_PROMPT_SHRINK_PASSES);
+    });
+
+    await run('applyPromptBudget shrink pass count stays within max passes', () => {
+        const limits = {
+            contextLimited: false,
+            truncatedSections: [],
+            gitReadFailures: 0,
+            omittedUnits: 0
+        };
+        const payload = {
+            analysisTarget: 'PROPOSED',
+            mergeKind: 'APEX',
+            scope: 'CLASS',
+            classes: [
+                {
+                    metadataName: 'Tiny',
+                    proposed: {
+                        cls: 'public class Tiny {}',
+                        metaXml: '<ApexClass/>',
+                        comparisons: { cls: { sourceVsProposed: 'DIFFERENT' } }
+                    }
+                }
+            ],
+            irreducibleRecordedFactsPad: 'z'.repeat(MAX_PROMPT_CHARS + 8_000),
+            contextNotes: limits
+        };
+
+        assert.throws(
+            () => applyPromptBudget(payload, limits, 1, 4_000),
+            (error) => error.code === MERGE_AI_SUMMARY_ERROR.CONTEXT_UNAVAILABLE
+        );
+        assert.ok((limits.promptShrinkPass || 0) <= MAX_PROMPT_SHRINK_PASSES);
+    });
+
+    await run('PROPOSED buildMergeAiPrompt requires comparison baselines', () => {
+        const prompt = buildMergeAiPrompt({
+            analysisTarget: ANALYSIS_TARGET.PROPOSED,
+            scope: 'OVERALL',
+            classes: []
+        });
+
+        assert.ok(prompt.includes('Actual Code Changes:'));
+        assert.ok(prompt.includes('comparison baseline explicitly'));
+        assert.ok(prompt.includes('advisory analysis only'));
     });
 
     await run('normalizeRequest accepts PROPOSED FILE', () => {

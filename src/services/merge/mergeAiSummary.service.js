@@ -36,6 +36,7 @@ const {
     captureProposedSnapshot,
     assertProposedSnapshotUnchanged
 } = require('./mergeAiSummary.proposedContext');
+const { truncateStringForPrompt } = require('./mergeAiSummary.changeFocus');
 
 const MERGE_KIND = Object.freeze({
     APEX: 'APEX',
@@ -151,10 +152,57 @@ function assertContextPrepActive(budgets) {
     }
 }
 
+function resolveIncludedUnitCount(finalPayload, eligibleUnitCount) {
+    if (Array.isArray(finalPayload.classes)) {
+        return finalPayload.classes.length;
+    }
+
+    if (Array.isArray(finalPayload.units)) {
+        return finalPayload.units.length;
+    }
+
+    if (Array.isArray(finalPayload.bundles)) {
+        return finalPayload.bundles.length;
+    }
+
+    if (finalPayload.scope === SUMMARY_SCOPE.FILE || finalPayload.fileAnalysis) {
+        return 1;
+    }
+
+    if (
+        Array.isArray(finalPayload.changedFileContexts) ||
+        Array.isArray(finalPayload.unchangedFiles)
+    ) {
+        const bundleIds = new Set();
+
+        for (const entry of finalPayload.changedFileContexts || []) {
+            if (entry.bundleIdentity) {
+                bundleIds.add(entry.bundleIdentity);
+            }
+        }
+
+        for (const entry of finalPayload.unchangedFiles || []) {
+            if (entry.bundleIdentity) {
+                bundleIds.add(entry.bundleIdentity);
+            }
+        }
+
+        if (bundleIds.size > 0) {
+            return bundleIds.size;
+        }
+
+        if (finalPayload.scope === SUMMARY_SCOPE.BUNDLE && finalPayload.bundleIdentity) {
+            return 1;
+        }
+    }
+
+    return eligibleUnitCount;
+}
+
 function buildPublicContextMeta(limits, eligibleUnitCount, finalPayload, promptBudgetReduced) {
-    const includedUnits =
-        finalPayload.units?.length ?? finalPayload.bundles?.length ?? eligibleUnitCount;
-    const omittedUnits = Math.max(0, eligibleUnitCount - includedUnits);
+    const includedUnits = resolveIncludedUnitCount(finalPayload, eligibleUnitCount);
+    const omittedFromCaps = Math.max(0, eligibleUnitCount - includedUnits);
+    const omittedUnits = Math.max(omittedFromCaps, limits.omittedUnits || 0);
     const contextCoverage = {
         totalUnits: eligibleUnitCount,
         includedUnits,
@@ -168,6 +216,10 @@ function buildPublicContextMeta(limits, eligibleUnitCount, finalPayload, promptB
 
     if ((limits.truncatedSections || []).length > 0) {
         contextLimitationReasons.push('CODE_EXCERPT_TRUNCATED');
+    }
+
+    if ((limits.changeFocusedSections || 0) > 0) {
+        contextLimitationReasons.push('CHANGE_FOCUSED_EXCERPTS');
     }
 
     if (promptBudgetReduced) {
@@ -1075,6 +1127,21 @@ function buildMergeAiPrompt(contextPayload) {
         ? 'Adapt analysis to the recorded fileType (JavaScript, HTML, CSS, XML, Apex, or other text).'
         : '';
 
+    const proposedAnalysisInstructions = isProposed
+        ? `
+PROPOSED merge analysis requirements:
+- Explain concrete code-level changes using RECORDED_FACTS excerpts, changeRegions, comparisons, methodMerge, and bundleRelationshipHints when present.
+- For added, modified, or removed functionality, state the comparison baseline explicitly (source vs proposed, destination vs proposed, or recorded merge decision).
+- Use recorded METHOD or JavaScript method resolutions as authoritative evidence of conflict resolution; do not invent decisions.
+- Destination-to-proposed differences may indicate potential impact on the destination organization after deployment, but do not claim deployment has occurred.
+- Source-to-proposed differences explain which source functionality was retained, modified, or omitted relative to the proposed merge result.
+- Distinguish confirmed syntactic references (bundleRelationshipHints with SYNTAX_MATCH) from inferred functional impact.
+- excerptMode CHANGE_FOCUSED means selected diff regions only, not the full file or class.
+- If a section has no supported evidence, state that no relevant change was identified within the available evidence (do not invent filler).
+- Do not claim successful deployment, execution, compatibility guarantees, security certification, performance optimization, or preservation of all business functionality unless directly supported by excerpts.
+- This is advisory analysis only, not validation or certification.`
+        : '';
+
     return `
 You are a Salesforce development advisor preparing an advisory merge summary.
 
@@ -1085,6 +1152,7 @@ Use exact method, property, selector, or symbol names only when they appear in R
 If code sides are unavailable, truncated, or omitted, state that explicitly.
 If information is missing, say it was not provided.
 ${fileTypeHint}
+${proposedAnalysisInstructions}
 
 Respond in plain text with these section headings exactly:
 ${headings.join('\n')}
@@ -1094,14 +1162,128 @@ ${JSON.stringify(contextPayload, null, 2)}
 `.trim();
 }
 
+const APEX_PROPOSED_FIELD_SHRINK_PLAN = [2_200, 1_400, 900, 550, 320, 120, 80];
+const MAX_PROMPT_SHRINK_PASSES = 16;
+
+function pushTruncationSection(limits, sectionKey) {
+    if (!sectionKey) {
+        return;
+    }
+
+    if (!limits.truncatedSections) {
+        limits.truncatedSections = [];
+    }
+
+    if (!limits.truncatedSections.includes(sectionKey)) {
+        limits.truncatedSections.push(sectionKey);
+    }
+}
+
+function shrinkApexProposedClassPayload(classes, pass, limits) {
+    if (!Array.isArray(classes) || !classes.length) {
+        return false;
+    }
+
+    let reduced = false;
+    const planIndex = Math.max(0, pass - 1);
+    const plannedCap = APEX_PROPOSED_FIELD_SHRINK_PLAN[planIndex];
+    const dynamicCap =
+        plannedCap === undefined
+            ? 60
+            : Math.max(
+                  80,
+                  Math.min(plannedCap, Math.floor(34_000 / Math.max(1, classes.length * 2)))
+              );
+    const fieldCap = plannedCap === undefined ? 60 : dynamicCap;
+
+    for (const entry of classes) {
+        if (entry.proposed) {
+            for (const key of ['cls', 'metaXml']) {
+                const value = entry.proposed[key];
+
+                if (typeof value === 'string' && value.length > fieldCap) {
+                    entry.proposed[key] = truncateStringForPrompt(value, fieldCap);
+                    reduced = true;
+                }
+            }
+
+            if (entry.proposed.changeRegions) {
+                delete entry.proposed.changeRegions;
+                reduced = true;
+            }
+
+            if (entry.proposed.comparisons) {
+                delete entry.proposed.comparisons;
+                reduced = true;
+            }
+
+            if (pass >= 2 && entry.proposed.clsExcerptMode) {
+                delete entry.proposed.clsExcerptMode;
+                delete entry.proposed.metaXmlExcerptMode;
+                reduced = true;
+            }
+        }
+
+        if (pass >= 3 && Array.isArray(entry.methodMerge?.methods)) {
+            const methodCount = entry.methodMerge.methods.length;
+            delete entry.methodMerge.methods;
+            entry.methodMerge.methodCount = methodCount;
+            reduced = true;
+        }
+
+        if (
+            pass >= 4 &&
+            typeof entry.proposed?.metaXml === 'string' &&
+            entry.proposed.metaXml.length > 24
+        ) {
+            entry.proposed.metaXml = '<ApexClass/>';
+            reduced = true;
+        }
+
+        if (pass >= 5 && entry.methodMerge) {
+            entry.methodMerge = {
+                methodCount: entry.methodMerge.methodCount ?? 0,
+                resolved: entry.methodMerge.resolved === true
+            };
+            reduced = true;
+        }
+
+        if (pass >= 8 && entry.proposed) {
+            if (
+                typeof entry.proposed.cls === 'string' &&
+                entry.proposed.cls !== '[omitted for prompt budget]'
+            ) {
+                entry.proposed.cls = '[omitted for prompt budget]';
+                reduced = true;
+            }
+
+            if (
+                typeof entry.proposed.metaXml === 'string' &&
+                entry.proposed.metaXml !== '[omitted for prompt budget]'
+            ) {
+                entry.proposed.metaXml = '[omitted for prompt budget]';
+                reduced = true;
+            }
+        }
+    }
+
+    if (reduced) {
+        pushTruncationSection(limits, `apex_proposed_shrink_pass_${pass}`);
+    }
+
+    return reduced;
+}
+
 function shrinkPayloadForBudget(payload, limits) {
     const next = { ...payload, contextNotes: { ...limits, contextLimited: true } };
     let reduced = false;
+    limits.promptShrinkPass = (limits.promptShrinkPass || 0) + 1;
+    const pass = limits.promptShrinkPass;
 
     if (Array.isArray(next.unchangedFiles) && next.unchangedFiles.length) {
         next.unchangedFiles = [];
         reduced = true;
-        limits.truncatedSections.push('unchanged_file_metadata_omitted');
+        pushTruncationSection(limits, 'unchanged_file_metadata_omitted');
     }
 
     if (Array.isArray(next.publishedGitExcerpts) && next.publishedGitExcerpts.length) {
@@ -1114,11 +1296,15 @@ function shrinkPayloadForBudget(payload, limits) {
     if (Array.isArray(next.changedFileContexts)) {
         for (const file of next.changedFileContexts) {
             for (const sideKey of ['base', 'destination', 'source']) {
-                if (file[sideKey]?.excerpt) {
-                    delete file[sideKey].excerpt;
-                    file[sideKey].availability = 'OMITTED_FOR_SIZE';
-                    reduced = true;
+                const side = file[sideKey];
+
+                if (!side?.excerpt) {
+                    continue;
                 }
+
+                delete side.excerpt;
+                side.availability = 'OMITTED_FOR_SIZE';
+                reduced = true;
             }
         }
     }
@@ -1133,16 +1319,51 @@ function shrinkPayloadForBudget(payload, limits) {
         }
     }
 
+    if (next.bundleRelationshipHints) {
+        delete next.bundleRelationshipHints;
+        reduced = true;
+        pushTruncationSection(limits, 'bundle_relationship_hints_omitted');
+    }
+
+    if (Array.isArray(next.changedFileContexts)) {
+        for (const file of next.changedFileContexts) {
+            if (file.changeRegions) {
+                delete file.changeRegions;
+                reduced = true;
+            }
+
+            if (file.comparisons) {
+                delete file.comparisons;
+                reduced = true;
+            }
+        }
+    }
+
+    if (next.fileAnalysis?.changeRegions) {
+        delete next.fileAnalysis.changeRegions;
+        reduced = true;
+    }
+
     if (Array.isArray(next.classes)) {
         for (const entry of next.classes) {
-            entry.sourceGitExcerpts = [];
-            entry.destinationGitExcerpts = [];
-            reduced = true;
+            if ((entry.sourceGitExcerpts || []).length > 0) {
+                entry.sourceGitExcerpts = [];
+                reduced = true;
+            }
+
+            if ((entry.destinationGitExcerpts || []).length > 0) {
+                entry.destinationGitExcerpts = [];
+                reduced = true;
+            }
+        }
+
+        if (next.analysisTarget === ANALYSIS_TARGET.PROPOSED) {
+            reduced = shrinkApexProposedClassPayload(next.classes, pass, limits) || reduced;
         }
     }
 
     if (reduced) {
-        limits.truncatedSections.push('deterministic_prompt_budget_reduction');
+        pushTruncationSection(limits, 'deterministic_prompt_budget_reduction');
     }
 
     return { payload: next, reduced };
@@ -1153,10 +1374,28 @@ function applyPromptBudget(payload, limits, eligibleUnitCount, maxPromptChars = 
     let prompt = buildMergeAiPrompt(finalPayload);
     let promptBudgetReduced = false;
 
+    if (limits.promptShrinkPass === undefined) {
+        limits.promptShrinkPass = 0;
+    }
+
     while (prompt.length > maxPromptChars) {
+        if (limits.promptShrinkPass >= MAX_PROMPT_SHRINK_PASSES) {
+            throw new MergeAiSummaryError(
+                MERGE_AI_SUMMARY_ERROR.CONTEXT_UNAVAILABLE,
+                'Merge summary context exceeds supported size limits.',
+                { promptChars: prompt.length },
+                422
+            );
+        }
+
         const step = shrinkPayloadForBudget(finalPayload, limits);
         finalPayload = step.payload;
         promptBudgetReduced = promptBudgetReduced || step.reduced;
+        prompt = buildMergeAiPrompt(finalPayload);
+
+        if (prompt.length <= maxPromptChars) {
+            break;
+        }
 
         if (!step.reduced) {
             throw new MergeAiSummaryError(
@@ -1166,8 +1405,6 @@ function applyPromptBudget(payload, limits, eligibleUnitCount, maxPromptChars = 
                 422
             );
         }
-
-        prompt = buildMergeAiPrompt(finalPayload);
     }
 
     const meta = buildPublicContextMeta(
@@ -1398,7 +1635,16 @@ async function generateMergeAiSummary(body = {}, options = {}) {
         return mapAiFailure({ code: 'AI_TIMEOUT' });
     }
 
-    const limits = prep.built.payload.contextNotes || { contextLimited: false };
+    const payloadContextNotes = prep.built.payload?.contextNotes;
+    const limits =
+        payloadContextNotes && typeof payloadContextNotes === 'object'
+            ? payloadContextNotes
+            : {
+                  contextLimited: false,
+                  truncatedSections: [],
+                  gitReadFailures: 0,
+                  omittedUnits: 0
+              };
     const {
         prompt,
         contextLimited,
@@ -1509,6 +1755,10 @@ module.exports = {
     CONTEXT_PREP_TIMEOUT_MS,
     OVERALL_REQUEST_TIMEOUT_MS,
     MAX_PROMPT_CHARS,
+    MAX_CLASS_EXCERPT_CHARS,
+    MAX_FILE_EXCERPT_CHARS,
+    MAX_OVERALL_UNITS,
+    MAX_PROMPT_SHRINK_PASSES,
     createMergeSummaryBudgets,
     applyPromptBudget,
     DISCLAIMER,
