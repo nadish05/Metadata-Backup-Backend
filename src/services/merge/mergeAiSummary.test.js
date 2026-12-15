@@ -2107,7 +2107,29 @@ async function main() {
             gitReadFailures: 0,
             omittedUnits: 0
         };
-        const filler = 'a'.repeat(12_000);
+        const postShrinkFloorPrompt = buildMergeAiPrompt({
+            analysisTarget: ANALYSIS_TARGET.PROPOSED,
+            mergeKind: 'LWC',
+            scope: 'BUNDLE',
+            bundleIdentity: 'demo',
+            changedFileContexts: [
+                {
+                    bundleIdentity: 'demo',
+                    relativePath: 'x.js',
+                    source: { availability: 'OMITTED_FOR_SIZE' },
+                    destination: { availability: 'OMITTED_FOR_SIZE' },
+                    proposed: { excerpt: 'final', availability: 'PRESENT' }
+                }
+            ],
+            contextNotes: {
+                contextLimited: true,
+                truncatedSections: ['deterministic_prompt_budget_reduction'],
+                gitReadFailures: 0,
+                omittedUnits: 0
+            }
+        });
+        const testBudget = postShrinkFloorPrompt.length + 128;
+        const filler = 'a'.repeat(testBudget + 8_000);
         const payload = {
             analysisTarget: 'PROPOSED',
             mergeKind: 'LWC',
@@ -2125,13 +2147,19 @@ async function main() {
             contextNotes: limits
         };
 
+        assert.ok(
+            buildMergeAiPrompt(payload).length > testBudget,
+            'fixture must exceed synthetic budget before reduction'
+        );
+
         const { prompt, contextLimitationReasons, contextCoverage } = applyPromptBudget(
             payload,
             limits,
             1,
-            6_000
+            testBudget
         );
 
+        assert.ok(prompt.length <= testBudget);
         assert.ok(prompt.includes('final'));
         assert.ok(!prompt.includes(filler.slice(0, 40)));
         assert.ok(contextLimitationReasons.includes('PROMPT_SIZE_EXCERPTS_OMITTED'));
@@ -2243,16 +2271,91 @@ async function main() {
         assert.ok((limits.promptShrinkPass || 0) <= MAX_PROMPT_SHRINK_PASSES);
     });
 
-    await run('PROPOSED buildMergeAiPrompt requires comparison baselines', () => {
+    await run('PROPOSED buildMergeAiPrompt guides plain-language functional explanations', () => {
         const prompt = buildMergeAiPrompt({
             analysisTarget: ANALYSIS_TARGET.PROPOSED,
+            mergeKind: 'APEX',
             scope: 'OVERALL',
             classes: []
         });
 
         assert.ok(prompt.includes('Actual Code Changes:'));
+        assert.ok(prompt.includes('Functional Impact:'));
         assert.ok(prompt.includes('comparison baseline explicitly'));
-        assert.ok(prompt.includes('advisory analysis only'));
+        assert.ok(prompt.includes('This is advisory analysis only:'));
+        assert.ok(prompt.includes('before publishing to Git'));
+        assert.ok(prompt.includes('Do not paste or reproduce entire classes'));
+        assert.ok(prompt.includes('facts.resolvedConflictCount counts inventory items still marked CONFLICT'));
+        assert.ok(
+            prompt.includes('Do not reply that verification suggestions were not provided in recorded facts')
+        );
+        assert.ok(prompt.includes('ACCEPT_SOURCE'));
+        assert.ok(prompt.includes('DESTINATION_BYTES'));
+    });
+
+    await run('PROPOSED buildMergeAiPrompt covers all PROPOSED scopes', () => {
+        const scopes = [
+            {
+                mergeKind: 'APEX',
+                scope: 'OVERALL',
+                payload: { classes: [] }
+            },
+            {
+                mergeKind: 'APEX',
+                scope: 'CLASS',
+                payload: { classes: [] }
+            },
+            {
+                mergeKind: 'LWC',
+                scope: 'OVERALL',
+                payload: { bundles: [] }
+            },
+            {
+                mergeKind: 'LWC',
+                scope: 'BUNDLE',
+                payload: { bundleIdentity: 'demo' }
+            },
+            {
+                mergeKind: 'LWC',
+                scope: 'FILE',
+                payload: { fileAnalysis: {} }
+            }
+        ];
+
+        for (const entry of scopes) {
+            const prompt = buildMergeAiPrompt({
+                analysisTarget: ANALYSIS_TARGET.PROPOSED,
+                ...entry
+            });
+            assert.ok(
+                prompt.includes('Executive Summary:'),
+                `missing headings for ${entry.mergeKind} ${entry.scope}`
+            );
+            assert.ok(
+                prompt.includes('Verification Suggestions:'),
+                `missing verification section for ${entry.mergeKind} ${entry.scope}`
+            );
+            assert.ok(
+                entry.scope === 'OVERALL'
+                    ? prompt.includes('consolidate the most important changes')
+                    : prompt.includes('scoped summary'),
+                `scope focus missing for ${entry.mergeKind} ${entry.scope}`
+            );
+        }
+    });
+
+    await run('PUBLISH buildMergeAiPrompt leaves legacy publish instructions unchanged', () => {
+        const prompt = buildMergeAiPrompt({
+            analysisTarget: ANALYSIS_TARGET.PUBLISH,
+            mergeKind: 'APEX',
+            scope: 'OVERALL',
+            classes: []
+        });
+
+        assert.ok(prompt.includes('What Changed After The Merge:'));
+        assert.ok(!prompt.includes('before publishing to Git'));
+        assert.ok(!prompt.includes('facts.resolvedConflictCount counts inventory items'));
+        assert.ok(!prompt.includes('Conflict Resolution Applied:'));
     });
 
     await run('normalizeRequest accepts PROPOSED FILE', () => {
