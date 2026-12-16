@@ -51,7 +51,9 @@ function mapMergeError(error) {
             RECOVERY_OPERATION_NOT_FOUND: 404,
             RECOVERY_VERIFICATION_NOT_ELIGIBLE: 409,
             SALESFORCE_INTENT_CONFLICT: 409,
-            INVALID_SALESFORCE_INTENT_ID: 400
+            INVALID_SALESFORCE_INTENT_ID: 400,
+            INSPECTION_NOT_AVAILABLE: 409,
+            APEX_ORDERING_CONFLICT: 409
         };
 
         return {

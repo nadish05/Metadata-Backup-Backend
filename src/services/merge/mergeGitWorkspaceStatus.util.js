@@ -57,6 +57,10 @@ function buildLwcGitWorkspaceStatus(session, { idempotent = false } = {}) {
 function buildApexGitWorkspaceStatus(session) {
     const publish = session?.publish || {};
     const revert = session?.revert || {};
+    const deploymentEvidenceSuperseded =
+        session?.manifest?.deploymentEvidenceSuperseded === true ||
+        revert.revertState === 'REVERTED';
+    const revertTerminal = revert.revertState === 'REVERTED';
 
     return {
         mergeKind: 'APEX',
@@ -66,15 +70,23 @@ function buildApexGitWorkspaceStatus(session) {
         revertOutcome: revert.revertState || 'NOT_REVERTED',
         publishedCommitSha: publish.publishedCommitSha || null,
         revertCommitSha: revert.revertCommitSha ?? null,
-        observedRemoteHeadSha: publish.publishedCommitSha || revert.revertCommitSha || null,
+        observedRemoteHeadSha:
+            revert.revertCommitSha ||
+            publish.publishedCommitSha ||
+            null,
         affectedClassCount: (publish.publishedClasses || []).length,
         gitCommitCreated:
             publish.publishState === 'PUBLISHED' && revert.noGitCommit !== true,
         noGitChangesRequired: revert.noGitCommit === true,
         remoteVerificationSucceeded:
-            publish.publishState === 'PUBLISHED' && Boolean(publish.publishedCommitSha),
-        verificationScope: null,
-        historicalResponseOnly: false,
+            revertTerminal && Boolean(revert.revertCommitSha || revert.noGitCommit === true)
+                ? true
+                : publish.publishState === 'PUBLISHED' &&
+                  Boolean(publish.publishedCommitSha),
+        verificationScope: revertTerminal ? 'publication_revert_terminal' : null,
+        historicalResponseOnly: revertTerminal,
+        deploymentEvidenceSuperseded,
+        revertTerminal,
         publishedClasses: (publish.publishedClasses || []).map((entry) => ({
             metadataName: entry.metadataName,
             filePath: entry.filePath

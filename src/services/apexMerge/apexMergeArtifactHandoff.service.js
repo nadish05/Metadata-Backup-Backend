@@ -106,6 +106,17 @@ function loadSealedSessionForHandoff(mergeSessionId) {
         );
     }
 
+    if (raw.manifest?.deploymentEvidenceSuperseded === true) {
+        throw new ApexMergeError(
+            MERGE_ERROR.SESSION_REVERTED,
+            'Sealed deployment evidence was superseded by publication revert.',
+            {
+                status: raw.status,
+                supersededReason: raw.manifest.supersededReason || null
+            }
+        );
+    }
+
     if (raw.status !== SESSION_STATUS.SEALED || !raw.manifest) {
         throw new ApexMergeError(
             MERGE_ERROR.SESSION_NOT_SEALED,

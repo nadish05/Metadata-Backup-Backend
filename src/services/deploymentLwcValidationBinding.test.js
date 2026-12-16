@@ -39,6 +39,12 @@ const {
     updateSession,
     SESSION_STATUS
 } = require('./lwcMerge/lwcMergeSession.store');
+const {
+    clearAllSessions: clearApexSessions,
+    createSessionRecord: createApexSession,
+    sealSession: sealApexSession
+} = require('./apexMerge/mergeSession.store');
+const { PUBLISH_STATE: APEX_PUBLISH_STATE } = require('./apexMerge/apexMergePublish.service');
 const { LWC_PUBLISH_STATE, LWC_REVERT_STATE } = require('./lwcMerge/lwcMergePublish.state');
 const { computeManifestDigest } = require('./lwcMerge/lwcMergeManifest.service');
 const deploymentValidationStatusStore = require('./deploymentValidationStatus.store');
@@ -50,7 +56,7 @@ const {
 
 const APPROVED_CANONICAL = getApprovedLwcMergeRepositoryCanonical();
 
-const REGISTERED_TEST_COUNT = 40;
+const REGISTERED_TEST_COUNT = 43;
 let passCount = 0;
 let failCount = 0;
 
@@ -147,6 +153,38 @@ function seedSealedSession({
 
     activeSessionId = created.lwcMergeSessionId;
     return activeSessionId;
+}
+
+function seedLiveApexManifestBinding({
+    commitSha = COMMIT_A,
+    mergeManifestId = 'manifest_apex_1'
+} = {}) {
+    clearApexSessions();
+    const session = createApexSession({
+        comparisonId: 'cmp-1',
+        deploymentPlanId: 'plan-1',
+        repoUrl: APPROVED_LWC_MERGE_REPOSITORY_URL,
+        sourceBranch: 'feature/lwc',
+        destinationBranch: 'main',
+        ownerVerifiedOrgId: '00DTESTORG',
+        classes: [],
+        publish: {
+            publishState: APEX_PUBLISH_STATE.PUBLISHED,
+            publishedCommitSha: commitSha
+        }
+    });
+
+    sealApexSession(session.mergeSessionId, {
+        mergeManifestId,
+        mergeSessionId: session.mergeSessionId,
+        deploymentEvidenceSuperseded: false,
+        units: []
+    });
+
+    return {
+        mergeManifestId,
+        mergeSessionId: session.mergeSessionId
+    };
 }
 
 function restoreDestinationOrg() {
@@ -869,12 +907,76 @@ async function main() {
         );
     });
 
+    await runTest('42 ordinary combined at B proceeds when apex session not in memory', async () => {
+        seedSealedSession({ headSha: COMMIT_B });
+        const apexManifest = seedLiveApexManifestBinding({ commitSha: COMMIT_A });
+        clearApexSessions();
+
+        const context = await verifyAuthoritativePublicationBinding({
+            deploymentPackage: buildBasePackage({
+                sourceCommitSha: COMMIT_B,
+                apexMergeManifest: apexManifest
+            }),
+            refreshToken: 'rt',
+            instanceUrl: 'https://example.my.salesforce.com',
+            orgId: '00DTESTORG'
+        });
+
+        assert.strictEqual(context.authoritativeSourceCommitSha, COMMIT_B);
+        assert.strictEqual(context.combinedSourceRecovery, null);
+    });
+
+    await runTest('43 superseded apex session still blocks ordinary bind at B', async () => {
+        seedSealedSession({ headSha: COMMIT_B });
+        const apexManifest = seedLiveApexManifestBinding({ commitSha: COMMIT_A });
+        const { updateSession: updateApexSession } = require('./apexMerge/mergeSession.store');
+
+        updateApexSession(apexManifest.mergeSessionId, {
+            manifest: {
+                mergeManifestId: apexManifest.mergeManifestId,
+                mergeSessionId: apexManifest.mergeSessionId,
+                deploymentEvidenceSuperseded: true,
+                supersededReason: 'PUBLICATION_REVERTED',
+                units: []
+            }
+        });
+
+        await expectCode(
+            verifyAuthoritativePublicationBinding({
+                deploymentPackage: buildBasePackage({
+                    sourceCommitSha: COMMIT_B,
+                    apexMergeManifest: apexManifest
+                }),
+                refreshToken: 'rt',
+                instanceUrl: 'https://example.my.salesforce.com',
+                orgId: '00DTESTORG'
+            }),
+            BINDING_ERROR.APEX_EVIDENCE_SUPERSEDED
+        );
+    });
+
+    await runTest('41 ordinary combined apex publish A binds at later LWC publish B', async () => {
+        seedSealedSession({ headSha: COMMIT_B });
+        const apexManifest = seedLiveApexManifestBinding({ commitSha: COMMIT_A });
+        const pkg = buildBasePackage({
+            sourceCommitSha: COMMIT_B,
+            apexMergeManifest: apexManifest
+        });
+        const context = await verifyAuthoritativePublicationBinding({
+            deploymentPackage: pkg,
+            refreshToken: 'rt',
+            instanceUrl: 'https://example.my.salesforce.com',
+            orgId: '00DTESTORG'
+        });
+
+        assert.strictEqual(context.authoritativeSourceCommitSha, COMMIT_B);
+        assert.strictEqual(context.historicalLwcPublicationCommitSha, COMMIT_B);
+        assert.strictEqual(context.combinedSourceRecovery, null);
+    });
+
     await runTest('39 apexMergeManifest identity bound for mixed deployment', async () => {
         seedSealedSession();
-        const apexManifest = {
-            mergeManifestId: 'manifest_apex_1',
-            mergeSessionId: 'merge_apex_1'
-        };
+        const apexManifest = seedLiveApexManifestBinding();
         const pkg = buildBasePackage({ apexMergeManifest: apexManifest });
         const context = await verifyAuthoritativePublicationBinding({
             deploymentPackage: pkg,
@@ -882,10 +984,7 @@ async function main() {
             instanceUrl: 'https://example.my.salesforce.com',
             orgId: '00DTESTORG'
         });
-        assert.deepStrictEqual(context.apexMergeBinding, {
-            mergeManifestId: 'manifest_apex_1',
-            mergeSessionId: 'merge_apex_1'
-        });
+        assert.deepStrictEqual(context.apexMergeBinding, apexManifest);
         const validationId = storeSuccessfulValidationBinding(pkg, {
             apexMergeBinding: context.apexMergeBinding
         });
@@ -905,16 +1004,10 @@ async function main() {
 
     await runTest('40 changed apexMergeManifest blocks deployment', async () => {
         seedSealedSession();
-        const apexManifest = {
-            mergeManifestId: 'manifest_apex_1',
-            mergeSessionId: 'merge_apex_1'
-        };
+        const apexManifest = seedLiveApexManifestBinding();
         const pkg = buildBasePackage({ apexMergeManifest: apexManifest });
         const validationId = storeSuccessfulValidationBinding(pkg, {
-            apexMergeBinding: {
-                mergeManifestId: 'manifest_apex_1',
-                mergeSessionId: 'merge_apex_1'
-            }
+            apexMergeBinding: apexManifest
         });
         await expectCode(
             prepareLwcValidationBindingGate({
@@ -922,7 +1015,7 @@ async function main() {
                     validatedValidationId: validationId,
                     apexMergeManifest: {
                         mergeManifestId: 'manifest_apex_2',
-                        mergeSessionId: 'merge_apex_1'
+                        mergeSessionId: apexManifest.mergeSessionId
                     }
                 }),
                 deploymentMode: 'DEPLOY',
@@ -931,7 +1024,7 @@ async function main() {
                 orgId: '00DTESTORG',
                 profileOnlyMinimalPackage: false
             }),
-            BINDING_ERROR.VALIDATION_BINDING_MISMATCH
+            BINDING_ERROR.APEX_MANIFEST_MISMATCH
         );
     });
 

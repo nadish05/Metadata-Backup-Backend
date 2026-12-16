@@ -39,6 +39,14 @@ const {
     revertPublishedMerge,
     sealMergeSession
 } = require('./mergeSession.service');
+const {
+    setApexMergeRepositoryAccessForTests,
+    resetApexMergeRepositoryAccessForTests
+} = require('./apexMergeGit.service');
+const {
+    bindDisposablePublishFixture,
+    clearDisposablePublishFixture
+} = require('../lwcMerge/lwcMergePublishTestHarness');
 
 const metaXml =
     '<?xml version="1.0"?><ApexClass xmlns="http://soap.sforce.com/2006/04/metadata"><apiVersion>59.0</apiVersion></ApexClass>';
@@ -149,6 +157,7 @@ async function initPublishRepository(fixtureRoot, options = {}) {
     ).stdout.trim();
 
     return {
+        fixtureRoot,
         barePath,
         clonePath,
         repoUrl: fileRepoUrl(barePath),
@@ -212,6 +221,25 @@ function buildResolvedMethodUnit(composedCls, metadataName = 'WeatherService', f
     };
 }
 
+function bindSessionLayerGitFixture(fixture, options = {}) {
+    bindDisposablePublishFixture(fixture.fixtureRoot);
+
+    if (options.useDirectRepository === false) {
+        resetApexMergeRepositoryAccessForTests();
+        return;
+    }
+
+    setApexMergeRepositoryAccessForTests({
+        mode: 'direct',
+        repoPath: fixture.clonePath
+    });
+}
+
+function clearSessionLayerGitFixture() {
+    clearDisposablePublishFixture();
+    resetApexMergeRepositoryAccessForTests();
+}
+
 function buildSession(units, pins, repoUrl, publish = null) {
     clearAllSessions();
     return createSessionRecord({
@@ -256,6 +284,9 @@ async function publishFixture(fixture, composedCls, extra = null) {
 }
 
 async function main() {
+    resetApexMergeRepositoryAccessForTests();
+    clearDisposablePublishFixture();
+
     const composedCls = buildComposedWeatherCls();
 
     await runTest('successful single-class revert restores pre-publish content', async () => {
@@ -440,6 +471,75 @@ async function main() {
         assert.strictEqual(remoteMeta.content, beforeMeta);
     });
 
+    await runTest('LWC-only follow-up commit on source branch survives Apex publication revert', async () => {
+        const root = path.join(os.tmpdir(), `apex-revert-lwc-followup-${Date.now()}`);
+        const fixture = await initPublishRepository(root);
+        const publish = await publishFixture(fixture, composedCls);
+        const lwcPath = 'force-app/main/default/lwc/demoWidget/demoWidget.js';
+        await mkdir(path.dirname(path.join(fixture.clonePath, lwcPath)), {
+            recursive: true
+        });
+        await writeFile(
+            path.join(fixture.clonePath, lwcPath),
+            'export default class DemoWidget {}',
+            'utf8'
+        );
+        await runGit(fixture.clonePath, 'checkout source');
+        await runGit(fixture.clonePath, `add ${lwcPath}`);
+        await runGit(fixture.clonePath, 'commit -m "lwc only publish"');
+        await runGit(fixture.clonePath, 'push origin source');
+        await runGit(fixture.clonePath, 'fetch origin');
+
+        const session = buildSession(
+            [
+                buildResolvedMethodUnit(
+                    composedCls,
+                    'WeatherService',
+                    fixture.clsPath
+                )
+            ],
+            {
+                sourceHeadSha: fixture.sourceHeadSha,
+                destinationHeadSha: fixture.destinationHeadSha
+            },
+            fixture.repoUrl,
+            {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: publish.publishedCommitSha,
+                publishedAt: publish.publishedAt,
+                publishedClasses: publish.publishedClasses
+            }
+        );
+
+        const { sealSession } = require('./mergeSession.store');
+        sealSession(session.mergeSessionId, {
+            schemaVersion: 1,
+            mergeManifestId: 'manifest_lwc_followup',
+            mergeSessionId: session.mergeSessionId,
+            comparisonId: session.comparisonId,
+            deploymentPlanId: session.deploymentPlanId,
+            units: []
+        });
+
+        bindSessionLayerGitFixture(fixture);
+
+        try {
+            await revertPublishedMerge(session.mergeSessionId, {
+                comparisonId: 'cmp-revert',
+                deploymentPlanId: 'plan-revert'
+            });
+
+            const lwcBlob = await showBlobAtRef(
+                fixture.clonePath,
+                'origin/source',
+                lwcPath
+            );
+            assert.ok(lwcBlob.content.includes('DemoWidget'));
+        } finally {
+            clearSessionLayerGitFixture();
+        }
+    });
+
     await runTest('unrelated file commit is preserved after revert', async () => {
         const root = path.join(os.tmpdir(), `apex-revert-unrelated-${Date.now()}`);
         const fixture = await initPublishRepository(root);
@@ -617,21 +717,27 @@ async function main() {
             publish
         );
 
-        const first = await revertPublishedMerge(session.mergeSessionId, {
-            comparisonId: 'cmp-revert',
-            deploymentPlanId: 'plan-revert'
-        });
-        const second = await revertPublishedMerge(session.mergeSessionId, {
-            comparisonId: 'cmp-revert',
-            deploymentPlanId: 'plan-revert'
-        });
+        bindSessionLayerGitFixture(fixture);
 
-        assert.strictEqual(first.revertState, REVERT_STATE.REVERTED);
-        assert.strictEqual(second.revertState, REVERT_STATE.REVERTED);
-        assert.strictEqual(
-            getSession(session.mergeSessionId).status,
-            SESSION_STATUS.REVERTED
-        );
+        try {
+            const first = await revertPublishedMerge(session.mergeSessionId, {
+                comparisonId: 'cmp-revert',
+                deploymentPlanId: 'plan-revert'
+            });
+            const second = await revertPublishedMerge(session.mergeSessionId, {
+                comparisonId: 'cmp-revert',
+                deploymentPlanId: 'plan-revert'
+            });
+
+            assert.strictEqual(first.revertState, REVERT_STATE.REVERTED);
+            assert.strictEqual(second.revertState, REVERT_STATE.REVERTED);
+            assert.strictEqual(
+                getSession(session.mergeSessionId).status,
+                SESSION_STATUS.REVERTED
+            );
+        } finally {
+            clearSessionLayerGitFixture();
+        }
     });
 
     await runTest('revert refused for unpublished session', async () => {
@@ -649,28 +755,147 @@ async function main() {
         );
     });
 
-    await runTest('revert refused for sealed session', async () => {
+    await runTest('eligible sealed published session can revert publication', async () => {
+        const root = path.join(os.tmpdir(), `apex-revert-sealed-${Date.now()}`);
+        const fixture = await initPublishRepository(root);
+        const publish = await publishFixture(fixture, composedCls);
         const session = buildSession(
-            [buildResolvedMethodUnit(composedCls)],
-            { sourceHeadSha: 'a', destinationHeadSha: 'b' },
-            'file://placeholder',
+            [
+                buildResolvedMethodUnit(
+                    composedCls,
+                    'WeatherService',
+                    fixture.clsPath
+                )
+            ],
+            {
+                sourceHeadSha: fixture.sourceHeadSha,
+                destinationHeadSha: fixture.destinationHeadSha
+            },
+            fixture.repoUrl,
             {
                 publishState: PUBLISH_STATE.PUBLISHED,
-                publishedCommitSha: 'abc',
-                publishedClasses: [
-                    { metadataName: 'WeatherService', filePath: 'x.cls' }
-                ]
+                publishedCommitSha: publish.publishedCommitSha,
+                publishedAt: publish.publishedAt,
+                publishedClasses: publish.publishedClasses
             }
         );
 
         const { sealSession } = require('./mergeSession.store');
-        sealSession(session.mergeSessionId, { mergeManifestId: 'm1', units: [] });
+        sealSession(session.mergeSessionId, {
+            schemaVersion: 1,
+            mergeManifestId: 'manifest_sealed_revert',
+            mergeSessionId: session.mergeSessionId,
+            comparisonId: session.comparisonId,
+            deploymentPlanId: session.deploymentPlanId,
+            units: []
+        });
+
+        bindSessionLayerGitFixture(fixture);
+
+        try {
+            const result = await revertPublishedMerge(session.mergeSessionId, {
+                comparisonId: 'cmp-revert',
+                deploymentPlanId: 'plan-revert'
+            });
+
+            assert.strictEqual(result.revertState, REVERT_STATE.REVERTED);
+            assert.strictEqual(
+                result.gitWorkspaceStatus.deploymentEvidenceSuperseded,
+                true
+            );
+            assert.strictEqual(result.gitWorkspaceStatus.revertTerminal, true);
+            assert.strictEqual(result.gitWorkspaceStatus.historicalResponseOnly, true);
+            const stored = getSession(session.mergeSessionId);
+            assert.strictEqual(stored.status, SESSION_STATUS.REVERTED);
+            assert.strictEqual(stored.manifest.deploymentEvidenceSuperseded, true);
+            assert.strictEqual(stored.artifactHandoff.authorized, false);
+        } finally {
+            clearSessionLayerGitFixture();
+        }
+    });
+
+    await runTest('repeated sealed publication revert remains idempotent', async () => {
+        const root = path.join(os.tmpdir(), `apex-revert-sealed-dup-${Date.now()}`);
+        const fixture = await initPublishRepository(root);
+        const publish = await publishFixture(fixture, composedCls);
+        const session = buildSession(
+            [
+                buildResolvedMethodUnit(
+                    composedCls,
+                    'WeatherService',
+                    fixture.clsPath
+                )
+            ],
+            {
+                sourceHeadSha: fixture.sourceHeadSha,
+                destinationHeadSha: fixture.destinationHeadSha
+            },
+            fixture.repoUrl,
+            {
+                publishState: PUBLISH_STATE.PUBLISHED,
+                publishedCommitSha: publish.publishedCommitSha,
+                publishedAt: publish.publishedAt,
+                publishedClasses: publish.publishedClasses
+            }
+        );
+
+        const { sealSession } = require('./mergeSession.store');
+        sealSession(session.mergeSessionId, {
+            schemaVersion: 1,
+            mergeManifestId: 'manifest_sealed_dup',
+            mergeSessionId: session.mergeSessionId,
+            comparisonId: session.comparisonId,
+            deploymentPlanId: session.deploymentPlanId,
+            units: []
+        });
+
+        bindSessionLayerGitFixture(fixture);
+
+        try {
+            await revertPublishedMerge(session.mergeSessionId, {
+                comparisonId: 'cmp-revert',
+                deploymentPlanId: 'plan-revert'
+            });
+            const second = await revertPublishedMerge(session.mergeSessionId, {
+                comparisonId: 'cmp-revert',
+                deploymentPlanId: 'plan-revert'
+            });
+
+            assert.strictEqual(second.revertState, REVERT_STATE.REVERTED);
+            assert.strictEqual(
+                getSession(session.mergeSessionId).status,
+                SESSION_STATUS.REVERTED
+            );
+        } finally {
+            clearSessionLayerGitFixture();
+        }
+    });
+
+    await runTest('revert refused for sealed session without successful publish', async () => {
+        const session = buildSession(
+            [buildResolvedMethodUnit(composedCls)],
+            { sourceHeadSha: 'a', destinationHeadSha: 'b' },
+            'file://placeholder'
+        );
+
+        const { sealSession } = require('./mergeSession.store');
+        sealSession(session.mergeSessionId, {
+            schemaVersion: 1,
+            mergeManifestId: 'm1',
+            mergeSessionId: session.mergeSessionId,
+            comparisonId: session.comparisonId,
+            deploymentPlanId: session.deploymentPlanId,
+            units: []
+        });
 
         await assert.rejects(
-            revertPublishedMerge(session.mergeSessionId),
+            revertPublishedMerge(session.mergeSessionId, {
+                comparisonId: 'cmp-revert',
+                deploymentPlanId: 'plan-revert'
+            }),
             (error) =>
                 error instanceof ApexMergeError &&
-                error.code === MERGE_ERROR.SESSION_SEALED
+                error.code === MERGE_ERROR.REVERT_NOT_ELIGIBLE
         );
     });
 
@@ -811,10 +1036,18 @@ async function main() {
         );
         assert.strictEqual(destinationHeadBefore, fixture.destinationHeadSha);
 
-        const revert = await revertPublishedMerge(session.mergeSessionId, {
-            comparisonId: 'cmp-revert',
-            deploymentPlanId: 'plan-revert'
-        });
+        bindSessionLayerGitFixture(fixture, { useDirectRepository: false });
+
+        let revert;
+
+        try {
+            revert = await revertPublishedMerge(session.mergeSessionId, {
+                comparisonId: 'cmp-revert',
+                deploymentPlanId: 'plan-revert'
+            });
+        } finally {
+            clearSessionLayerGitFixture();
+        }
 
         assert.strictEqual(revert.revertState, REVERT_STATE.REVERTED);
         assert.ok(revert.revertCommitSha);

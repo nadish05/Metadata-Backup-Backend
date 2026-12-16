@@ -3,7 +3,7 @@
 const path = require('path');
 const { spawn } = require('child_process');
 
-const { shellQuote } = require('../apexMerge/apexMergeGit.service');
+const { shellQuote } = require('../apexMerge/apexMergeGitShell.util');
 const { LwcMergeSessionError, LWC_MERGE_ERROR } = require('./lwcMergeSession.errors');
 
 const GIT_SUBPROCESS_DEFAULT_TIMEOUT_MS = 120_000;

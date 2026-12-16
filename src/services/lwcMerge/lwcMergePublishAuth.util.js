@@ -8,7 +8,7 @@ const { fileURLToPath } = require('url');
 const { execFileSync, execFile } = require('child_process');
 const util = require('util');
 
-const { shellQuote } = require('../apexMerge/apexMergeGit.service');
+const { shellQuote } = require('../apexMerge/apexMergeGitShell.util');
 const {
     GIT_SUBPROCESS_PUSH_FETCH_TIMEOUT_MS,
     runGitArgv

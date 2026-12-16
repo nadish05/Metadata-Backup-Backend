@@ -81,7 +81,7 @@ function acquireGitMutationCoordination(coordinationKey, lwcMergeSessionId) {
     if (holder && holder !== sessionId) {
         throw new LwcMergeSessionError(
             LWC_MERGE_ERROR.ORDERING_CONFLICT,
-            'Another LWC merge operation is mutating this repository source branch.',
+            'Another merge operation is mutating this repository source branch.',
             { coordinationKey: key, holderSessionId: holder }
         );
     }

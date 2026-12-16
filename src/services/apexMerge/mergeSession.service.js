@@ -165,7 +165,11 @@ function requireOpenSession(mergeSessionId, { comparisonId, deploymentPlanId } =
     return session;
 }
 
-function requireRevertEligibleSession(mergeSessionId, { comparisonId, deploymentPlanId } = {}) {
+function requireRevertEligibleSession(
+    mergeSessionId,
+    { comparisonId, deploymentPlanId } = {},
+    options = {}
+) {
     const session = getSession(mergeSessionId);
 
     if (!session) {
@@ -176,10 +180,28 @@ function requireRevertEligibleSession(mergeSessionId, { comparisonId, deployment
     }
 
     if (session.status === SESSION_STATUS.SEALED) {
-        throw new ApexMergeError(
-            MERGE_ERROR.SESSION_SEALED,
-            'Cannot revert a sealed merge session.'
-        );
+        if (options.allowSealedPublicationRevert !== true) {
+            throw new ApexMergeError(
+                MERGE_ERROR.SESSION_SEALED,
+                'Cannot revert a sealed merge session.'
+            );
+        }
+
+        if (!session.manifest) {
+            throw new ApexMergeError(
+                MERGE_ERROR.REVERT_NOT_ELIGIBLE,
+                'Sealed session is missing a manifest required for publication revert.',
+                { status: session.status }
+            );
+        }
+
+        if (session.publish?.publishState !== PUBLISH_STATE.PUBLISHED) {
+            throw new ApexMergeError(
+                MERGE_ERROR.REVERT_NOT_ELIGIBLE,
+                'Sealed session has not been successfully published.',
+                { publishState: session.publish?.publishState ?? null }
+            );
+        }
     }
 
     if (session.revertInProgress) {
@@ -201,6 +223,29 @@ function requireRevertEligibleSession(mergeSessionId, { comparisonId, deployment
 
     assertCorrelation(session, { comparisonId, deploymentPlanId });
     return session;
+}
+
+function buildPublicationRevertFinalizationPatch(session) {
+    const now = new Date().toISOString();
+
+    const manifest = session.manifest
+        ? {
+              ...session.manifest,
+              deploymentEvidenceSuperseded: true,
+              supersededAt: now,
+              supersededReason: 'PUBLICATION_REVERTED'
+          }
+        : null;
+
+    const artifactHandoff = {
+        ...(session.artifactHandoff || {}),
+        authorized: false,
+        revokedAt: now,
+        revokeReason: 'PUBLICATION_REVERTED',
+        mergeSessionId: session.mergeSessionId
+    };
+
+    return { manifest, artifactHandoff };
 }
 
 function mapClassPreviewResponse(unit) {
@@ -790,8 +835,12 @@ async function publishMergeSession(mergeSessionId, body = {}) {
 
     let publishResult;
 
+    const { withApexGitMutationCoordination } = require('./apexMergeGitMutationCoordination.util');
+
     try {
-        publishResult = await publishMethodMergeSession(working, metadataNames);
+        publishResult = await withApexGitMutationCoordination(working, () =>
+            publishMethodMergeSession(working, metadataNames)
+        );
     } catch (error) {
         const failedOperations = updateApexOperation(working, backendOperationId, {
             state: 'FAILED',
@@ -868,7 +917,9 @@ async function revertPublishedMerge(mergeSessionId, body = {}) {
         };
     }
 
-    requireRevertEligibleSession(mergeSessionId, body);
+    requireRevertEligibleSession(mergeSessionId, body, {
+        allowSealedPublicationRevert: true
+    });
 
     session = getSession(mergeSessionId);
     const backendOperationId = generateApexOperationId('apex_rev_op');
@@ -910,8 +961,12 @@ async function revertPublishedMerge(mergeSessionId, body = {}) {
 
     let revertResult;
 
+    const { withApexGitMutationCoordination } = require('./apexMergeGitMutationCoordination.util');
+
     try {
-        revertResult = await revertMethodMergeSession(working);
+        revertResult = await withApexGitMutationCoordination(working, () =>
+            revertMethodMergeSession(working)
+        );
     } catch (error) {
         const failedOperations = updateApexOperation(working, backendOperationId, {
             state: 'UNCERTAIN',
@@ -932,10 +987,15 @@ async function revertPublishedMerge(mergeSessionId, body = {}) {
         observedRemoteHeadSha: revertResult.revertCommitSha ?? null
     });
 
+    const preFinalSession = getSession(mergeSessionId);
+    const finalization = buildPublicationRevertFinalizationPatch(preFinalSession);
+
     const updated = updateSession(mergeSessionId, {
         status: SESSION_STATUS.REVERTED,
         revertInProgress: false,
         publishOperations: completedOperations,
+        manifest: finalization.manifest,
+        artifactHandoff: finalization.artifactHandoff,
         revert: {
             revertState: revertResult.revertState,
             revertCommitSha: revertResult.revertCommitSha ?? null,
@@ -1048,6 +1108,16 @@ async function readAuthorizedMergeSession(mergeSessionId, body = {}) {
     }
 
     response.gitWorkspaceStatus = buildApexGitWorkspaceStatus(session);
+
+    if (body.inspection?.requested === true) {
+        const {
+            buildCompletedApexInspection
+        } = require('./apexMergeCompletedInspection.service');
+        response.completedApexInspection = buildCompletedApexInspection(
+            session,
+            body.inspection
+        );
+    }
 
     return response;
 }

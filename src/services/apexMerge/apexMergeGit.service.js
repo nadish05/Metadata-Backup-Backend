@@ -7,6 +7,7 @@ const util = require('util');
 const { exec } = require('child_process');
 
 const { MERGE_ERROR, ApexMergeError } = require('./apexMerge.errors');
+const { shellQuote } = require('./apexMergeGitShell.util');
 
 const execAsync = util.promisify(exec);
 const mkdir = util.promisify(fs.mkdir);
@@ -16,8 +17,21 @@ const rm = util.promisify(fs.rm);
 
 const CONFLICT_MARKER_PATTERN = /^<{7}|^={7}|^>{7}/m;
 
-function shellQuote(value) {
-    return `"${String(value).replace(/"/g, '\\"')}"`;
+let repositoryAccessMode = 'clone';
+let directRepositoryPath = null;
+
+function setApexMergeRepositoryAccessForTests(options = {}) {
+    repositoryAccessMode = options.mode === 'direct' ? 'direct' : 'clone';
+    directRepositoryPath = options.repoPath || null;
+}
+
+function resetApexMergeRepositoryAccessForTests() {
+    repositoryAccessMode = 'clone';
+    directRepositoryPath = null;
+}
+
+function isApexMergeDirectRepositoryAccessForTests() {
+    return repositoryAccessMode === 'direct' && Boolean(directRepositoryPath);
 }
 
 function getAuthenticatedRepoUrl(repoUrl) {
@@ -50,8 +64,32 @@ async function removeDirectory(targetPath) {
  * @param {string} repoUrl
  * @param {(ctx: { repoPath: string }) => Promise<T>} callback
  */
-async function withFetchedRepository(repoUrl, callback) {
-    const repoPath = path.join(os.tmpdir(), `apex-merge-git-${Date.now()}`);
+function resolveEphemeralApexCloneParentDirectory() {
+    const {
+        isDisposableGitAuthorizationActive,
+        getDisposableAuthorizationSnapshot
+    } = require('../lwcMerge/lwcMergePublishAuth.util');
+
+    if (isDisposableGitAuthorizationActive()) {
+        const snapshot = getDisposableAuthorizationSnapshot();
+
+        if (snapshot?.fixtureRoot) {
+            return path.resolve(snapshot.fixtureRoot);
+        }
+    }
+
+    return os.tmpdir();
+}
+
+async function withApexMergeRepository(repoUrl, callback) {
+    if (isApexMergeDirectRepositoryAccessForTests()) {
+        return callback({ repoPath: directRepositoryPath });
+    }
+
+    const repoPath = path.join(
+        resolveEphemeralApexCloneParentDirectory(),
+        `apex-merge-git-${Date.now()}`
+    );
     const authenticatedUrl = getAuthenticatedRepoUrl(repoUrl);
 
     try {
@@ -68,6 +106,10 @@ async function withFetchedRepository(repoUrl, callback) {
     } finally {
         await removeDirectory(repoPath);
     }
+}
+
+async function withFetchedRepository(repoUrl, callback) {
+    return withApexMergeRepository(repoUrl, callback);
 }
 
 async function revParseOriginHead(repoPath, branch) {
@@ -199,7 +241,11 @@ async function collectBranchHeads(repoPath, sourceBranch, destinationBranch) {
 }
 
 module.exports = {
+    withApexMergeRepository,
     withFetchedRepository,
+    setApexMergeRepositoryAccessForTests,
+    resetApexMergeRepositoryAccessForTests,
+    isApexMergeDirectRepositoryAccessForTests,
     revParseOriginHead,
     mergeBaseSha,
     showBlobAtRef,

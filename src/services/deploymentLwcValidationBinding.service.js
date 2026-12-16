@@ -55,7 +55,21 @@ const BINDING_ERROR = Object.freeze({
     VALIDATION_DEPLOY_ALREADY_RUN: 'LWC_BINDING_VALIDATION_DEPLOY_ALREADY_RUN',
     SCOPE_MISMATCH: 'LWC_BINDING_SCOPE_MISMATCH',
     WORKSPACE_COMMIT_MISMATCH: 'LWC_BINDING_WORKSPACE_COMMIT_MISMATCH',
-    PROFILE_ONLY_INCOMPATIBLE: 'LWC_BINDING_PROFILE_ONLY_INCOMPATIBLE'
+    PROFILE_ONLY_INCOMPATIBLE: 'LWC_BINDING_PROFILE_ONLY_INCOMPATIBLE',
+    OBSOLETE_PUBLICATION_COMMIT: 'LWC_BINDING_OBSOLETE_PUBLICATION_COMMIT',
+    COMBINED_RECOVERY_REQUIRED: 'LWC_BINDING_COMBINED_RECOVERY_REQUIRED',
+    COMBINED_RECOVERY_NOT_FOUND: 'LWC_BINDING_COMBINED_RECOVERY_NOT_FOUND',
+    COMBINED_RECOVERY_MISMATCH: 'LWC_BINDING_COMBINED_RECOVERY_MISMATCH',
+    COMBINED_LWC_ARTIFACT_DRIFT: 'LWC_BINDING_COMBINED_LWC_ARTIFACT_DRIFT',
+    COMBINED_LWC_INVENTORY_UNAVAILABLE: 'LWC_BINDING_COMBINED_LWC_INVENTORY_UNAVAILABLE',
+    COMBINED_APEX_ARTIFACT_DRIFT: 'LWC_BINDING_COMBINED_APEX_ARTIFACT_DRIFT',
+    COMBINED_APEX_COMMIT_MISMATCH: 'LWC_BINDING_COMBINED_APEX_COMMIT_MISMATCH',
+    COMBINED_APEX_EVIDENCE_REQUIRED: 'LWC_BINDING_COMBINED_APEX_EVIDENCE_REQUIRED',
+    APEX_SESSION_NOT_FOUND: 'LWC_BINDING_APEX_SESSION_NOT_FOUND',
+    APEX_SESSION_NOT_SEALED: 'LWC_BINDING_APEX_SESSION_NOT_SEALED',
+    APEX_EVIDENCE_SUPERSEDED: 'LWC_BINDING_APEX_EVIDENCE_SUPERSEDED',
+    APEX_MANIFEST_MISMATCH: 'LWC_BINDING_APEX_MANIFEST_MISMATCH',
+    APEX_PUBLICATION_NOT_ELIGIBLE: 'LWC_BINDING_APEX_PUBLICATION_NOT_ELIGIBLE'
 });
 
 class DeploymentLwcBindingError extends Error {
@@ -568,21 +582,97 @@ async function verifyAuthoritativePublicationBinding({
 
     assertPublicationEvidenceEligible(publication);
 
-    const authoritativeHead = resolveAuthoritativeObservedRemoteHead(publication);
+    const historicalLwcPublicationCommitSha =
+        resolveAuthoritativeObservedRemoteHead(publication);
     const requestedCommit = normalizeHexLower(deploymentPackage.sourceCommitSha);
+    const apexMergeBinding = normalizeApexMergeBindingIdentity(deploymentPackage);
 
-    if (authoritativeHead !== requestedCommit) {
-        throw new DeploymentLwcBindingError(
-            BINDING_ERROR.STALE_SOURCE_COMMIT,
-            'Requested sourceCommitSha does not match the authoritative observed remote HEAD.',
-            { authoritativeHead, requestedCommit }
+    let authoritativeSourceCommitSha = historicalLwcPublicationCommitSha;
+    let combinedSourceRecovery = null;
+
+    if (historicalLwcPublicationCommitSha !== requestedCommit) {
+        const {
+            resolveActiveCombinedRecoveryGrant,
+            revalidateCombinedRecoveryArtifacts,
+            assertLiveApexSessionEligible
+        } = require('./deploymentCombinedSourceVerification.service');
+
+        const grant = resolveActiveCombinedRecoveryGrant({
+            deploymentPackage,
+            binding,
+            apexBinding: apexMergeBinding,
+            candidateSha: requestedCommit,
+            verifiedDestinationOrgId: verifiedOrgId
+        });
+
+        if (!grant) {
+            const {
+                isExplicitCombinedSourceRecoveryAdmission
+            } = require('./deploymentCombinedSourceVerification.service');
+
+            if (
+                isExplicitCombinedSourceRecoveryAdmission(
+                    deploymentPackage,
+                    historicalLwcPublicationCommitSha,
+                    requestedCommit
+                )
+            ) {
+                throw new DeploymentLwcBindingError(
+                    BINDING_ERROR.OBSOLETE_PUBLICATION_COMMIT,
+                    'Requested source commit is not the historical LWC publication SHA; combined source recovery verification is required before deployment admission.',
+                    {
+                        historicalLwcPublicationCommitSha,
+                        requestedCommit
+                    }
+                );
+            }
+
+            throw new DeploymentLwcBindingError(
+                BINDING_ERROR.STALE_SOURCE_COMMIT,
+                'Requested sourceCommitSha does not match the authoritative observed remote HEAD.',
+                {
+                    authoritativeHead: historicalLwcPublicationCommitSha,
+                    requestedCommit
+                }
+            );
+        }
+
+        assertLiveApexSessionEligible(
+            apexMergeBinding,
+            deploymentPackage,
+            requestedCommit
         );
+
+        await revalidateCombinedRecoveryArtifacts({
+            grant,
+            deploymentPackage,
+            publication,
+            apexBinding: apexMergeBinding
+        });
+
+        authoritativeSourceCommitSha = grant.verifiedDeploymentSourceCommitSha;
+        combinedSourceRecovery = {
+            verificationGrantId: grant.grantId,
+            verifiedDeploymentSourceCommitSha: grant.verifiedDeploymentSourceCommitSha,
+            historicalLwcPublicationCommitSha: grant.historicalLwcPublicationCommitSha,
+            combinedSourceIntegrityDigest: grant.combinedSourceIntegrityDigest
+        };
+    } else if (apexMergeBinding) {
+        const {
+            assertApexMergeEvidenceNotSuperseded
+        } = require('./deploymentCombinedSourceVerification.service');
+
+        assertApexMergeEvidenceNotSuperseded(apexMergeBinding, deploymentPackage, {
+            requireLiveSession: false
+        });
     }
 
     return {
         session,
         publication,
-        authoritativeSourceCommitSha: authoritativeHead,
+        authoritativeSourceCommitSha,
+        historicalLwcPublicationCommitSha,
+        combinedSourceRecovery,
         verifiedDestinationOrgId: verifiedOrgId,
         scopeFingerprint: computeDeploymentScopeFingerprint(deploymentPackage),
         bindingRequest: {
@@ -601,7 +691,7 @@ async function verifyAuthoritativePublicationBinding({
         },
         comparisonId,
         deploymentPlanId,
-        apexMergeBinding: normalizeApexMergeBindingIdentity(deploymentPackage)
+        apexMergeBinding
     };
 }
 
@@ -727,6 +817,38 @@ function assertBindingRecordsMatch(liveContext, storedBinding) {
         throw new DeploymentLwcBindingError(
             BINDING_ERROR.VALIDATION_BINDING_MISMATCH,
             'Validation binding Apex identity mismatch.'
+        );
+    }
+
+    if (storedBinding.combinedSourceRecovery?.verificationGrantId) {
+        const liveRecovery = liveContext.combinedSourceRecovery || null;
+        const storedRecovery = storedBinding.combinedSourceRecovery;
+
+        if (
+            !liveRecovery ||
+            liveRecovery.verificationGrantId !==
+                storedRecovery.verificationGrantId ||
+            normalizeComparable(liveRecovery.verifiedDeploymentSourceCommitSha) !==
+                normalizeComparable(storedRecovery.verifiedDeploymentSourceCommitSha)
+        ) {
+            throw new DeploymentLwcBindingError(
+                BINDING_ERROR.VALIDATION_BINDING_MISMATCH,
+                'Validation binding combined source recovery mismatch.'
+            );
+        }
+    }
+
+    const liveHistorical = normalizeComparable(
+        liveContext.historicalLwcPublicationCommitSha
+    );
+    const storedHistorical = normalizeComparable(
+        storedBinding.historicalLwcPublicationCommitSha
+    );
+
+    if (storedHistorical && liveHistorical !== storedHistorical) {
+        throw new DeploymentLwcBindingError(
+            BINDING_ERROR.VALIDATION_BINDING_MISMATCH,
+            'Validation binding historical LWC publication commit mismatch.'
         );
     }
 }
@@ -915,6 +1037,9 @@ function buildCompletedValidationBindingRecord({
         contentFingerprint: computeDeploymentContentFingerprint(
             generatedDeploymentPackage
         ),
+        historicalLwcPublicationCommitSha:
+            context.historicalLwcPublicationCommitSha || null,
+        combinedSourceRecovery: context.combinedSourceRecovery || null,
         recordedAt: new Date().toISOString()
     };
 }
@@ -995,5 +1120,10 @@ module.exports = {
     computeDeploymentContentFingerprint,
     resolveOptionalPinnedSourceCommitSha,
     assertPinnedSourceValidationRecordMatches,
-    APPROVED_LWC_MERGE_REPOSITORY_URL
+    APPROVED_LWC_MERGE_REPOSITORY_URL,
+    verifyAuthenticatedDestinationOrg,
+    resolveAuthoritativeObservedRemoteHead,
+    canonicalRepoIdentity,
+    normalizeHexLower,
+    isGitObjectId
 };

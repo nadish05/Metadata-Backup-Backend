@@ -14,10 +14,16 @@ const deploymentSnapshotArtifactController = require('../controllers/deploymentS
 
 const deploymentAiResolutionController = require('../controllers/deploymentAiResolution.controller');
 const deploymentSupportBundleController = require('../controllers/deploymentSupportBundle.controller');
+const deploymentCombinedSourceVerificationController = require('../controllers/deploymentCombinedSourceVerification.controller');
 
 router.post(
     '/analyze',
     deploymentController.analyzeDependencies
+);
+
+router.post(
+    '/combined-source-verification',
+    deploymentCombinedSourceVerificationController.verifyCombinedDeploymentSource
 );
 
 // Async validation transport (start → background → poll).
