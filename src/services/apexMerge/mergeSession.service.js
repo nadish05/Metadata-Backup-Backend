@@ -863,7 +863,8 @@ async function publishMergeSession(mergeSessionId, body = {}) {
             publishState: publishResult.publishState,
             publishedCommitSha: publishResult.publishedCommitSha,
             publishedAt: publishResult.publishedAt,
-            publishedClasses: publishResult.publishedClasses
+            publishedClasses: publishResult.publishedClasses,
+            noGitCommit: publishResult.noGitCommit === true
         },
         publishOperations: completedOperations
     });
@@ -880,6 +881,7 @@ async function publishMergeSession(mergeSessionId, body = {}) {
         publishedCommitSha: publishResult.publishedCommitSha,
         publishedAt: publishResult.publishedAt,
         publishedClasses: publishResult.publishedClasses,
+        noGitCommit: publishResult.noGitCommit === true,
         inputMergePins,
         publishOperationId: backendOperationId,
         salesforceIntentId,

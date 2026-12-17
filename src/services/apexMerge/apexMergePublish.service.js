@@ -236,7 +236,8 @@ async function tryIdempotentPublish({
         publishState: PUBLISH_STATE.PUBLISHED,
         publishedCommitSha,
         publishedAt: existingPublish.publishedAt,
-        publishedClasses: existingPublish.publishedClasses
+        publishedClasses: existingPublish.publishedClasses,
+        noGitCommit: existingPublish.noGitCommit === true
     };
 }
 
@@ -359,7 +360,8 @@ async function publishMethodMergeInRepo({
             publishedClasses: publishUnits.map((unit) => ({
                 metadataName: unit.metadataName,
                 filePath: unit.filePath
-            }))
+            })),
+            noGitCommit: true
         };
     }
 
@@ -482,7 +484,8 @@ async function publishMethodMergeInRepo({
                 publishedClasses: publishUnits.map((unit) => ({
                     metadataName: unit.metadataName,
                     filePath: unit.filePath
-                }))
+                })),
+                noGitCommit: false
             };
         }
 
@@ -533,8 +536,31 @@ async function publishMethodMergeInRepo({
         publishedClasses: publishUnits.map((unit) => ({
             metadataName: unit.metadataName,
             filePath: unit.filePath
-        }))
+        })),
+        noGitCommit: false
     };
+}
+
+function resolvePublishNoGitCommitEvidence(session = {}) {
+    const publish = session.publish || {};
+
+    if (publish.noGitCommit === true) {
+        return true;
+    }
+
+    if (publish.noGitCommit === false) {
+        return false;
+    }
+
+    const pin =
+        session.inputMergePins?.sourceHeadSha || session.gitPins?.sourceHeadSha;
+
+    return (
+        publish.publishState === PUBLISH_STATE.PUBLISHED &&
+        Boolean(publish.publishedCommitSha) &&
+        Boolean(pin) &&
+        String(publish.publishedCommitSha) === String(pin)
+    );
 }
 
 async function publishMethodMergeSession(session, metadataNames) {
@@ -576,6 +602,7 @@ module.exports = {
     GIT_PUBLISH_USER_NAME,
     sha256Utf8,
     resolveInputMergePins,
+    resolvePublishNoGitCommitEvidence,
     selectPublishUnits,
     publishMethodMergeInRepo,
     publishMethodMergeSession,

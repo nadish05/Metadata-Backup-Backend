@@ -57,6 +57,8 @@ function buildLwcGitWorkspaceStatus(session, { idempotent = false } = {}) {
 function buildApexGitWorkspaceStatus(session) {
     const publish = session?.publish || {};
     const revert = session?.revert || {};
+    const { resolvePublishNoGitCommitEvidence } = require('../apexMerge/apexMergePublish.service');
+    const publishNoGitCommit = resolvePublishNoGitCommitEvidence(session);
     const deploymentEvidenceSuperseded =
         session?.manifest?.deploymentEvidenceSuperseded === true ||
         revert.revertState === 'REVERTED';
@@ -76,8 +78,9 @@ function buildApexGitWorkspaceStatus(session) {
             null,
         affectedClassCount: (publish.publishedClasses || []).length,
         gitCommitCreated:
-            publish.publishState === 'PUBLISHED' && revert.noGitCommit !== true,
-        noGitChangesRequired: revert.noGitCommit === true,
+            publish.publishState === 'PUBLISHED' && publishNoGitCommit !== true,
+        noGitChangesRequired: publishNoGitCommit === true,
+        revertNoGitCommit: revert.noGitCommit === true,
         remoteVerificationSucceeded:
             revertTerminal && Boolean(revert.revertCommitSha || revert.noGitCommit === true)
                 ? true

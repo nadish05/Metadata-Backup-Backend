@@ -2,7 +2,10 @@
 
 const { MERGE_ERROR, ApexMergeError } = require('./apexMerge.errors');
 const { SESSION_STATUS } = require('./mergeSession.store');
-const { PUBLISH_STATE } = require('./apexMergePublish.service');
+const {
+    PUBLISH_STATE,
+    resolvePublishNoGitCommitEvidence
+} = require('./apexMergePublish.service');
 const MAX_APEX_INSPECTION_ENVELOPE_BYTES = 512 * 1024;
 const MAX_INSPECTION_BODY_CHARS = 32_000;
 const MAX_THREE_WAY_SIDE_CHARS = 8_000;
@@ -212,7 +215,8 @@ function buildCompletedApexInspection(session, request = {}) {
             ? {
                   publishState: session.publish.publishState,
                   publishedAt: session.publish.publishedAt || null,
-                  publishedClasses: session.publish.publishedClasses || []
+                  publishedClasses: session.publish.publishedClasses || [],
+                  noGitCommit: resolvePublishNoGitCommitEvidence(session)
               }
             : null,
         revert: session.revert || null,

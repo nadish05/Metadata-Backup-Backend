@@ -28,6 +28,7 @@ const {
     updateSession
 } = require('./mergeSession.store');
 const { publishMergeSession } = require('./mergeSession.service');
+const { buildApexGitWorkspaceStatus } = require('../merge/mergeGitWorkspaceStatus.util');
 const {
     buildMethodPreviewUnit,
     resolveMethodMergeUnit,
@@ -863,6 +864,100 @@ async function main() {
                 error instanceof ApexMergeError &&
                 error.code === MERGE_ERROR.SESSION_SEALED
         );
+    });
+
+    await runTest('no-change publication persists noGitCommit evidence', async () => {
+        const root = path.join(os.tmpdir(), `apex-publish-nochange-${Date.now()}`);
+        const fixture = await initPublishRepository(root);
+        const headBefore = fixture.sourceHeadSha;
+
+        const result = await publishMethodMergeInRepo({
+            repoPath: fixture.clonePath,
+            sourceBranch: 'source',
+            destinationBranch: 'destination',
+            inputMergePins: {
+                sourceHeadSha: fixture.sourceHeadSha,
+                destinationHeadSha: fixture.destinationHeadSha
+            },
+            publishUnits: [
+                {
+                    metadataName: 'WeatherService',
+                    filePath: fixture.clsPath,
+                    metaXmlPath: fixture.metaPath,
+                    clsContent: fixture.sourceCls,
+                    clsSha256: sha256Utf8(fixture.sourceCls)
+                }
+            ]
+        });
+
+        assert.strictEqual(result.publishState, PUBLISH_STATE.PUBLISHED);
+        assert.strictEqual(result.noGitCommit, true);
+        assert.strictEqual(result.publishedCommitSha, headBefore);
+
+        const headAfter = (
+            await execAsync(
+                `cd ${JSON.stringify(fixture.clonePath)} && git rev-parse origin/source`
+            )
+        ).stdout.trim();
+
+        assert.strictEqual(headAfter, headBefore);
+
+        const status = buildApexGitWorkspaceStatus({
+            publish: {
+                publishState: result.publishState,
+                publishedCommitSha: result.publishedCommitSha,
+                noGitCommit: result.noGitCommit
+            },
+            inputMergePins: {
+                sourceHeadSha: fixture.sourceHeadSha,
+                destinationHeadSha: fixture.destinationHeadSha
+            }
+        });
+
+        assert.strictEqual(status.gitCommitCreated, false);
+        assert.strictEqual(status.noGitChangesRequired, true);
+    });
+
+    await runTest('changed-content publication records noGitCommit false', async () => {
+        const root = path.join(os.tmpdir(), `apex-publish-changed-${Date.now()}`);
+        const fixture = await initPublishRepository(root);
+
+        const result = await publishMethodMergeInRepo({
+            repoPath: fixture.clonePath,
+            sourceBranch: 'source',
+            destinationBranch: 'destination',
+            inputMergePins: {
+                sourceHeadSha: fixture.sourceHeadSha,
+                destinationHeadSha: fixture.destinationHeadSha
+            },
+            publishUnits: [
+                {
+                    metadataName: 'WeatherService',
+                    filePath: fixture.clsPath,
+                    metaXmlPath: fixture.metaPath,
+                    clsContent: composedCls,
+                    clsSha256: sha256Utf8(composedCls)
+                }
+            ]
+        });
+
+        assert.strictEqual(result.noGitCommit, false);
+        assert.notStrictEqual(result.publishedCommitSha, fixture.sourceHeadSha);
+
+        const status = buildApexGitWorkspaceStatus({
+            publish: {
+                publishState: result.publishState,
+                publishedCommitSha: result.publishedCommitSha,
+                noGitCommit: result.noGitCommit
+            },
+            inputMergePins: {
+                sourceHeadSha: fixture.sourceHeadSha,
+                destinationHeadSha: fixture.destinationHeadSha
+            }
+        });
+
+        assert.strictEqual(status.gitCommitCreated, true);
+        assert.strictEqual(status.noGitChangesRequired, false);
     });
 
     await runTest('existing FULL merge regression tests remain green', async () => {

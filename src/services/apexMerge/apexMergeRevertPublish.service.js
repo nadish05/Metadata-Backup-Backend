@@ -285,12 +285,93 @@ async function alreadyAtPrePublishContent(repoPath, remoteHead, prePublishSha, r
             return false;
         }
 
-        if (atHead.sha256 === unit.publishedClsSha256) {
+        if (
+            atHead.sha256 === unit.publishedClsSha256 &&
+            pre.sha256 !== unit.publishedClsSha256
+        ) {
             return false;
         }
     }
 
     return true;
+}
+
+async function remoteApexFilesMatchPrePublishAtHead(
+    repoPath,
+    remoteHead,
+    prePublishSha,
+    revertUnits
+) {
+    for (const unit of revertUnits) {
+        const atHead = await remoteMatchesPrePublishBlob(
+            repoPath,
+            remoteHead,
+            unit
+        );
+        const pre = await remoteMatchesPrePublishBlob(
+            repoPath,
+            prePublishSha,
+            unit
+        );
+
+        if (!atHead.matches || !pre.matches || atHead.sha256 !== pre.sha256) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+async function verifyLegacyNoChangePublicationEvidence(
+    repoPath,
+    remoteHead,
+    prePublishSha,
+    revertUnits
+) {
+    if (
+        !remoteHead ||
+        !prePublishSha ||
+        String(remoteHead) !== String(prePublishSha)
+    ) {
+        return false;
+    }
+
+    for (const unit of revertUnits) {
+        const matchesPublished = await remoteBlobMatchesSha(
+            repoPath,
+            remoteHead,
+            unit
+        );
+
+        if (!matchesPublished) {
+            return false;
+        }
+
+        const pre = await remoteMatchesPrePublishBlob(
+            repoPath,
+            prePublishSha,
+            unit
+        );
+
+        if (!pre.matches || pre.sha256 !== unit.publishedClsSha256) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+function buildNoOpRevertResult(revertUnits) {
+    return {
+        revertState: REVERT_STATE.REVERTED,
+        revertCommitSha: null,
+        revertedAt: new Date().toISOString(),
+        revertedClasses: revertUnits.map((unit) => ({
+            metadataName: unit.metadataName,
+            filePath: unit.filePath
+        })),
+        noGitCommit: true
+    };
 }
 
 /**
@@ -304,6 +385,7 @@ async function revertMethodMergeInRepo({
     publishedCommitSha,
     revertUnits,
     existingRevert = null,
+    publishNoGitCommit = undefined,
     deps = {}
 } = {}) {
     const git = deps.runGit || runGit;
@@ -362,6 +444,54 @@ async function revertMethodMergeInRepo({
     }
 
     const noCommitPublish = publishedCommitSha === prePublishSha;
+    let authoritativeNoChangePublication = publishNoGitCommit === true;
+
+    if (
+        !authoritativeNoChangePublication &&
+        publishNoGitCommit !== false &&
+        noCommitPublish
+    ) {
+        authoritativeNoChangePublication =
+            await verifyLegacyNoChangePublicationEvidence(
+                repoPath,
+                remoteHead,
+                prePublishSha,
+                revertUnits
+            );
+    }
+
+    if (authoritativeNoChangePublication) {
+        await assertPublishedFilesUnchanged(repoPath, remoteHead, revertUnits);
+
+        if (
+            (await remoteApexFilesMatchPrePublishAtHead(
+                repoPath,
+                remoteHead,
+                prePublishSha,
+                revertUnits
+            )) ||
+            (await alreadyAtPrePublishContent(
+                repoPath,
+                remoteHead,
+                prePublishSha,
+                revertUnits
+            ))
+        ) {
+            return buildNoOpRevertResult(revertUnits);
+        }
+
+        if (publishNoGitCommit === true) {
+            throw new ApexMergeError(
+                MERGE_ERROR.REVERT_NOT_ELIGIBLE,
+                'No-change Apex publication cannot be Git-reverted while relevant source files are not already at pre-publish content.',
+                {
+                    remoteHead,
+                    prePublishSha,
+                    publishedCommitSha
+                }
+            );
+        }
+    }
 
     if (!noCommitPublish) {
         const ancestorOk = await isAncestor(
@@ -404,16 +534,7 @@ async function revertMethodMergeInRepo({
             revertUnits
         )
     ) {
-        return {
-            revertState: REVERT_STATE.REVERTED,
-            revertCommitSha: null,
-            revertedAt: new Date().toISOString(),
-            revertedClasses: revertUnits.map((unit) => ({
-                metadataName: unit.metadataName,
-                filePath: unit.filePath
-            })),
-            noGitCommit: true
-        };
+        return buildNoOpRevertResult(revertUnits);
     }
 
     const prePublishContents = new Map();
@@ -660,7 +781,8 @@ async function revertMethodMergeSession(session) {
                 inputMergePins,
                 publishedCommitSha,
                 revertUnits: units,
-                existingRevert: session.revert || null
+                existingRevert: session.revert || null,
+                publishNoGitCommit: session.publish?.noGitCommit
             })
     );
 
