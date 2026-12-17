@@ -288,7 +288,14 @@ async function loadLwcFilePreview(session, bundle, relativePath, limits) {
             fileType: preview.fileType,
             changeClassification: preview.changeClassification,
             resolutionStatus: preview.resolutionStatus,
+            resolutionStrategy: file.resolutionStrategy || null,
             proposedAction: file.proposedAction || null,
+            conflict: file.conflict
+                ? {
+                      kind: file.conflict.kind,
+                      reason: file.conflict.reason
+                  }
+                : null,
             methodMerge: summarizeMethodMergePreview(file.methodMergePreview),
             base: sideToPromptSide(preview.base, maxChars, limits, comparisonTexts, {
                 sideRole: 'PROPOSED',

@@ -37,6 +37,17 @@ const {
     assertProposedSnapshotUnchanged
 } = require('./mergeAiSummary.proposedContext');
 const { truncateStringForPrompt } = require('./mergeAiSummary.changeFocus');
+const {
+    buildProposedChangeIndex,
+    attachCoverageToItems,
+    SCHEMA_VERSION
+} = require('./mergeAiSummary.changeIndex');
+const {
+    DELIMITER_START,
+    DELIMITER_END,
+    MAX_NARRATIVE_FIELD_CHARS,
+    processProposedAiVisualizationResponse
+} = require('./mergeAiSummary.changeVisualization.parse');
 
 const MERGE_KIND = Object.freeze({
     APEX: 'APEX',
@@ -1166,11 +1177,48 @@ Safeguards:
 - This is advisory analysis only: explain expected behavior from available evidence; do not state the merged code was executed, tested, validated, or deployed successfully.`;
 }
 
+function buildChangeVisualizationPromptInstructions(changeVisualizationIndex) {
+    if (!Array.isArray(changeVisualizationIndex) || !changeVisualizationIndex.length) {
+        return '';
+    }
+
+    return `
+
+Structured visualization appendix (PROPOSED only):
+After the complete plain-text report above, append the delimiter ${DELIMITER_START} on its own line, then JSON, then ${DELIMITER_END} on its own line.
+The JSON must contain only: { "narratives": [ { "changeId", "sourceBehavior", "destinationBehavior", "mergedBehavior", "businessImpact" } ] }.
+Use changeId values exactly from changeVisualizationIndex in RECORDED_FACTS. Do not add other keys.
+Do not include resolution labels, entity types, identities, or evidence states in the JSON.
+Describe behavior only from supplied evidence. Use null when evidence is insufficient.
+Keep each narrative field under ${MAX_NARRATIVE_FIELD_CHARS} characters.
+If you cannot provide narratives, still produce the full plain-text report and omit the appendix entirely.`;
+}
+
+function stripInternalVisualizationFields(items) {
+    return items.map((entry) => {
+        const copy = { ...entry };
+        delete copy._priority;
+        delete copy._sortKey;
+
+        if (!copy.narrative) {
+            copy.narrative = {
+                sourceBehavior: null,
+                destinationBehavior: null,
+                mergedBehavior: null,
+                businessImpact: null
+            };
+        }
+
+        return copy;
+    });
+}
+
 function buildMergeAiPrompt(contextPayload) {
     const target = contextPayload.analysisTarget || ANALYSIS_TARGET.PUBLISH;
     const scope = contextPayload.scope || SUMMARY_SCOPE.OVERALL;
     const isFileScope = scope === SUMMARY_SCOPE.FILE;
     const isProposed = target === ANALYSIS_TARGET.PROPOSED;
+    const changeVisualizationIndex = contextPayload.changeVisualizationIndex;
 
     const headings = isProposed || isFileScope
         ? [
@@ -1218,6 +1266,7 @@ ${proposedAnalysisInstructions}
 
 Respond in plain text with these section headings exactly:
 ${headings.join('\n')}
+${buildChangeVisualizationPromptInstructions(changeVisualizationIndex)}
 
 RECORDED_FACTS:
 ${JSON.stringify(contextPayload, null, 2)}
@@ -1707,17 +1756,44 @@ async function generateMergeAiSummary(body = {}, options = {}) {
                   gitReadFailures: 0,
                   omittedUnits: 0
               };
-    const {
-        prompt,
-        contextLimited,
-        contextCoverage,
-        contextLimitationReasons
-    } = applyPromptBudget(
+    const budgetResult = applyPromptBudget(
         prep.built.payload,
         limits,
         prep.built.eligibleUnitCount,
         maxPromptChars
     );
+    let prompt = budgetResult.prompt;
+    const {
+        contextLimited,
+        contextCoverage,
+        contextLimitationReasons
+    } = budgetResult;
+
+    let proposedChangeIndex = null;
+    let visualizationPromptEnabled = false;
+
+    if (prep.isProposed) {
+        proposedChangeIndex = buildProposedChangeIndex({
+            mergeKind: prep.kind,
+            session: prep.session,
+            request: prep.request,
+            finalPayload: budgetResult.finalPayload,
+            scopeUnits: prep.scopeUnits
+        });
+
+        if (proposedChangeIndex.items.length > 0) {
+            const payloadWithVisualization = {
+                ...budgetResult.finalPayload,
+                changeVisualizationIndex: proposedChangeIndex.promptIndex
+            };
+            const visualizationPrompt = buildMergeAiPrompt(payloadWithVisualization);
+
+            if (visualizationPrompt.length <= maxPromptChars) {
+                prompt = visualizationPrompt;
+                visualizationPromptEnabled = true;
+            }
+        }
+    }
 
     const provider = prep.request.provider;
     const model = provider === 'openai' ? DEFAULT_OPENAI_MODEL : DEFAULT_GEMINI_MODEL;
@@ -1766,45 +1842,87 @@ async function generateMergeAiSummary(body = {}, options = {}) {
 
     const isFileScope = prep.request.scope === SUMMARY_SCOPE.FILE;
 
+    let summaryText = String(aiResult.text || '').trim();
+    let changeVisualization;
+
+    if (prep.isProposed && proposedChangeIndex?.items?.length) {
+        const indexedItems = attachCoverageToItems(
+            stripInternalVisualizationFields(proposedChangeIndex.items),
+            proposedChangeIndex.coverage
+        );
+
+        if (visualizationPromptEnabled) {
+            const processed = processProposedAiVisualizationResponse(
+                summaryText,
+                indexedItems
+            );
+
+            if (!processed.reportRecoveryFailed) {
+                summaryText = processed.summaryText;
+                changeVisualization =
+                    processed.changeVisualization ||
+                    {
+                        schemaVersion: SCHEMA_VERSION,
+                        narrativeStatus: 'SKIPPED',
+                        items: stripInternalVisualizationFields(indexedItems),
+                        coverage: proposedChangeIndex.coverage
+                    };
+            }
+        } else {
+            changeVisualization = {
+                schemaVersion: SCHEMA_VERSION,
+                narrativeStatus: 'SKIPPED',
+                items: stripInternalVisualizationFields(indexedItems),
+                coverage: proposedChangeIndex.coverage
+            };
+        }
+    }
+
+    const mergeAiSummary = {
+        generated: true,
+        analysisTarget: prep.request.analysisTarget,
+        mergeKind: prep.request.mergeKind,
+        scope: prep.request.scope,
+        metadataName:
+            prep.request.scope === SUMMARY_SCOPE.CLASS
+                ? prep.request.metadataName
+                : undefined,
+        bundleIdentity:
+            prep.request.scope === SUMMARY_SCOPE.BUNDLE || isFileScope
+                ? prep.request.bundleIdentity
+                : undefined,
+        relativePath: isFileScope ? prep.request.relativePath : undefined,
+        contentRevision: prep.isProposed
+            ? reloaded.revision ?? undefined
+            : undefined,
+        contentFingerprint:
+            prep.isProposed && prep.kind === MERGE_KIND.APEX
+                ? prep.built.contentFingerprint
+                : undefined,
+        previewIdentity:
+            prep.isProposed && prep.kind === MERGE_KIND.LWC
+                ? reloaded.previewIdentity || undefined
+                : undefined,
+        publishedCommitSha: prep.isProposed
+            ? undefined
+            : prep.review?.commitSha,
+        provider: aiResult.provider,
+        model: aiResult.model || model,
+        summaryText,
+        facts: prep.built.facts,
+        contextLimited: contextLimited === true,
+        contextCoverage,
+        contextLimitationReasons,
+        disclaimer: DISCLAIMER
+    };
+
+    if (changeVisualization) {
+        mergeAiSummary.changeVisualization = changeVisualization;
+    }
+
     return {
         success: true,
-        mergeAiSummary: {
-            generated: true,
-            analysisTarget: prep.request.analysisTarget,
-            mergeKind: prep.request.mergeKind,
-            scope: prep.request.scope,
-            metadataName:
-                prep.request.scope === SUMMARY_SCOPE.CLASS
-                    ? prep.request.metadataName
-                    : undefined,
-            bundleIdentity:
-                prep.request.scope === SUMMARY_SCOPE.BUNDLE || isFileScope
-                    ? prep.request.bundleIdentity
-                    : undefined,
-            relativePath: isFileScope ? prep.request.relativePath : undefined,
-            contentRevision: prep.isProposed
-                ? reloaded.revision ?? undefined
-                : undefined,
-            contentFingerprint:
-                prep.isProposed && prep.kind === MERGE_KIND.APEX
-                    ? prep.built.contentFingerprint
-                    : undefined,
-            previewIdentity:
-                prep.isProposed && prep.kind === MERGE_KIND.LWC
-                    ? reloaded.previewIdentity || undefined
-                    : undefined,
-            publishedCommitSha: prep.isProposed
-                ? undefined
-                : prep.review?.commitSha,
-            provider: aiResult.provider,
-            model: aiResult.model || model,
-            summaryText: String(aiResult.text || '').trim(),
-            facts: prep.built.facts,
-            contextLimited: contextLimited === true,
-            contextCoverage,
-            contextLimitationReasons,
-            disclaimer: DISCLAIMER
-        }
+        mergeAiSummary
     };
 }
 
@@ -1828,5 +1946,8 @@ module.exports = {
     authorizeAndLoadSession,
     generateMergeAiSummary,
     buildMergeAiPrompt,
-    capturePublicationSnapshot
+    buildChangeVisualizationPromptInstructions,
+    capturePublicationSnapshot,
+    buildProposedChangeIndex,
+    processProposedAiVisualizationResponse
 };
