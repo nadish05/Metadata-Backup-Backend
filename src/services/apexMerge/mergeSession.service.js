@@ -915,7 +915,10 @@ async function revertPublishedMerge(mergeSessionId, body = {}) {
             revertState: existing.revertState || REVERT_STATE.REVERTED,
             revertCommitSha: existing.revertCommitSha ?? null,
             revertedAt: existing.revertedAt,
-            revertedClasses: existing.revertedClasses || []
+            revertedClasses: existing.revertedClasses || [],
+            observedRemoteHeadSha: existing.observedRemoteHeadSha ?? null,
+            freshRemoteVerification: false,
+            idempotent: true
         };
     }
 
@@ -986,7 +989,8 @@ async function revertPublishedMerge(mergeSessionId, body = {}) {
         state: 'CONFIRMED',
         completedAt: new Date().toISOString(),
         publishedCommitSha: revertResult.revertCommitSha ?? null,
-        observedRemoteHeadSha: revertResult.revertCommitSha ?? null
+        observedRemoteHeadSha:
+            revertResult.observedRemoteHeadSha ?? revertResult.revertCommitSha ?? null
     });
 
     const preFinalSession = getSession(mergeSessionId);
@@ -1003,7 +1007,10 @@ async function revertPublishedMerge(mergeSessionId, body = {}) {
             revertCommitSha: revertResult.revertCommitSha ?? null,
             revertedAt: revertResult.revertedAt,
             revertedClasses: revertResult.revertedClasses,
-            noGitCommit: revertResult.noGitCommit === true
+            noGitCommit: revertResult.noGitCommit === true,
+            observedRemoteHeadSha: revertResult.observedRemoteHeadSha ?? null,
+            freshRemoteVerification: revertResult.freshRemoteVerification === true,
+            idempotent: revertResult.idempotent === true
         }
     });
 
@@ -1016,6 +1023,9 @@ async function revertPublishedMerge(mergeSessionId, body = {}) {
         revertCommitSha: updated.revert.revertCommitSha,
         revertedAt: updated.revert.revertedAt,
         revertedClasses: updated.revert.revertedClasses,
+        observedRemoteHeadSha: updated.revert.observedRemoteHeadSha ?? null,
+        freshRemoteVerification: updated.revert.freshRemoteVerification === true,
+        idempotent: updated.revert.idempotent === true,
         revertOperationId: backendOperationId,
         salesforceIntentId,
         gitWorkspaceStatus: buildApexGitWorkspaceStatus(updated)

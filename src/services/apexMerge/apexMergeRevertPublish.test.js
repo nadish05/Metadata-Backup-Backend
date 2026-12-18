@@ -324,6 +324,14 @@ async function main() {
         });
 
         assert.strictEqual(revert.revertState, REVERT_STATE.REVERTED);
+        assert.strictEqual(revert.freshRemoteVerification, true);
+        assert.strictEqual(revert.idempotent, false);
+        const remoteHeadAfterRevert = await revParseOriginHead(
+            fixture.clonePath,
+            'source'
+        );
+        assert.strictEqual(revert.observedRemoteHeadSha, remoteHeadAfterRevert);
+        assert.strictEqual(revert.observedRemoteHeadSha, revert.revertCommitSha);
         const remoteCls = await showBlobAtRef(
             fixture.clonePath,
             'origin/source',
@@ -1055,6 +1063,8 @@ async function main() {
         assert.strictEqual(revert.revertState, REVERT_STATE.REVERTED);
         assert.ok(revert.revertCommitSha);
         assert.notStrictEqual(revert.revertCommitSha, publishedCommitSha);
+        assert.strictEqual(revert.freshRemoteVerification, true);
+        assert.strictEqual(revert.idempotent, false);
 
         const stored = getSession(session.mergeSessionId);
         assert.strictEqual(stored.status, SESSION_STATUS.REVERTED);
@@ -1067,7 +1077,9 @@ async function main() {
             'source'
         );
         assert.strictEqual(remoteHeadAfterRevert, revert.revertCommitSha);
+        assert.strictEqual(revert.observedRemoteHeadSha, remoteHeadAfterRevert);
         assert.notStrictEqual(remoteHeadAfterRevert, publishedCommitSha);
+        assert.strictEqual(stored.revert.observedRemoteHeadSha, remoteHeadAfterRevert);
 
         const remoteCls = await showBlobAtRef(
             fixture.clonePath,
@@ -1133,6 +1145,8 @@ async function main() {
 
             assert.strictEqual(revert.revertState, REVERT_STATE.REVERTED);
             assert.strictEqual(revert.revertCommitSha, null);
+            assert.strictEqual(revert.freshRemoteVerification, true);
+            assert.strictEqual(revert.idempotent, false);
 
             const stored = getSession(session.mergeSessionId);
             assert.strictEqual(stored.status, SESSION_STATUS.REVERTED);
@@ -1141,6 +1155,8 @@ async function main() {
 
             const headAfter = await revParseOriginHead(fixture.clonePath, 'source');
             assert.strictEqual(headAfter, headBefore);
+            assert.strictEqual(revert.observedRemoteHeadSha, headAfter);
+            assert.strictEqual(stored.revert.observedRemoteHeadSha, headAfter);
 
             const inspection = buildCompletedApexInspection(stored, {});
             assert.strictEqual(inspection.inspectionScope, 'COMPLETED_REVERTED');
@@ -1148,6 +1164,8 @@ async function main() {
 
             const workspace = buildApexGitWorkspaceStatus(stored);
             assert.strictEqual(workspace.revertNoGitCommit, true);
+            assert.strictEqual(workspace.observedRemoteHeadSha, headAfter);
+            assert.strictEqual(workspace.historicalResponseOnly, false);
         } finally {
             clearSessionLayerGitFixture();
         }
@@ -1210,12 +1228,19 @@ async function main() {
 
                 assert.strictEqual(revert.revertState, REVERT_STATE.REVERTED);
                 assert.strictEqual(revert.revertCommitSha, null);
+                assert.strictEqual(revert.freshRemoteVerification, true);
+                assert.notStrictEqual(publish.publishedCommitSha, headAfterLwc);
 
                 const remoteHeadAfterRevert = await revParseOriginHead(
                     fixture.clonePath,
                     'source'
                 );
                 assert.strictEqual(remoteHeadAfterRevert, headAfterLwc);
+                assert.strictEqual(revert.observedRemoteHeadSha, headAfterLwc);
+                assert.notStrictEqual(
+                    revert.observedRemoteHeadSha,
+                    publish.publishedCommitSha
+                );
 
                 const lwcBlob = await showBlobAtRef(
                     fixture.clonePath,
@@ -1304,8 +1329,23 @@ async function main() {
             });
 
             assert.strictEqual(first.revertCommitSha, null);
+            assert.strictEqual(first.freshRemoteVerification, true);
+            assert.strictEqual(first.observedRemoteHeadSha, fixture.sourceHeadSha);
+
             assert.strictEqual(second.revertState, REVERT_STATE.REVERTED);
-            assert.strictEqual(getSession(session.mergeSessionId).revert.noGitCommit, true);
+            assert.strictEqual(second.idempotent, true);
+            assert.strictEqual(second.freshRemoteVerification, false);
+            assert.strictEqual(
+                second.observedRemoteHeadSha,
+                first.observedRemoteHeadSha
+            );
+
+            const stored = getSession(session.mergeSessionId);
+            assert.strictEqual(stored.revert.noGitCommit, true);
+
+            const workspace = buildApexGitWorkspaceStatus(stored);
+            assert.strictEqual(workspace.historicalResponseOnly, false);
+            assert.strictEqual(workspace.observedRemoteHeadSha, first.observedRemoteHeadSha);
         } finally {
             clearSessionLayerGitFixture();
         }

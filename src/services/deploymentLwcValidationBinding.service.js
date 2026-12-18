@@ -174,6 +174,14 @@ function assertPinnedSourceValidationRecordMatches(deploymentPackage, pinnedSha)
         );
     }
 
+    if (job.result?.restoredSourceValidationBinding?.status === 'COMPLETED') {
+        throw new DeploymentLwcBindingError(
+            BINDING_ERROR.VALIDATION_BINDING_MISMATCH,
+            'Referenced validation used restored-source admission; use a restored-source deployment request.',
+            { admissionMode: 'RESTORED_SOURCE' }
+        );
+    }
+
     const storedSha = normalizeHexLower(job.result?.validatedSourceCommitSha);
 
     if (!storedSha || storedSha !== normalizeHexLower(pinnedSha)) {
@@ -903,11 +911,68 @@ async function prepareLwcValidationBindingGate({
     orgId,
     profileOnlyMinimalPackage
 }) {
+    const {
+        isRestoredSourceAdmissionRequest,
+        verifyRestoredSourceAdmission,
+        assertRestoredSourceValidationRecordMatches
+    } = require('./deploymentRestoredSourceAdmission.service');
+
     if (profileOnlyMinimalPackage === true && isCompleteLwcBindingRequest(deploymentPackage)) {
         throw new DeploymentLwcBindingError(
             BINDING_ERROR.PROFILE_ONLY_INCOMPATIBLE,
             'LWC publication binding cannot be combined with profile-only minimal validation.'
         );
+    }
+
+    if (profileOnlyMinimalPackage === true && isRestoredSourceAdmissionRequest(deploymentPackage)) {
+        throw new DeploymentLwcBindingError(
+            BINDING_ERROR.PROFILE_ONLY_INCOMPATIBLE,
+            'Restored-source admission cannot be combined with profile-only minimal validation.'
+        );
+    }
+
+    if (isRestoredSourceAdmissionRequest(deploymentPackage)) {
+        if (hasPartialLwcBindingFields(deploymentPackage)) {
+            throw new DeploymentLwcBindingError(
+                BINDING_ERROR.INCOMPLETE_LWC_BINDING,
+                'Restored-source admission cannot be combined with a partial LWC publication binding.',
+                { reason: 'RESTORED_SOURCE_CONFLICT' }
+            );
+        }
+
+        if (isCompleteLwcBindingRequest(deploymentPackage)) {
+            const { RESTORED_SOURCE_ERROR } = require('./deploymentRestoredSourceAdmission.service');
+
+            throw new DeploymentLwcBindingError(
+                RESTORED_SOURCE_ERROR.CONFLICT_WITH_PUBLICATION_BINDING,
+                'Restored-source admission cannot be combined with an active LWC publication binding.'
+            );
+        }
+
+        const workspaceSourceCommitSha =
+            resolveOptionalPinnedSourceCommitSha(deploymentPackage);
+        const context = await verifyRestoredSourceAdmission({
+            deploymentPackage,
+            refreshToken,
+            instanceUrl,
+            orgId
+        });
+
+        if (deploymentMode === 'DEPLOY') {
+            assertRestoredSourceValidationRecordMatches(deploymentPackage, context);
+        } else if (deploymentPackage.validatedValidationId) {
+            throw new DeploymentLwcBindingError(
+                BINDING_ERROR.INVALID_LWC_BINDING,
+                'validatedValidationId is only permitted for deploymentMode DEPLOY.'
+            );
+        }
+
+        return {
+            active: false,
+            restoredSourceActive: true,
+            context,
+            workspaceSourceCommitSha: context.authoritativeSourceCommitSha
+        };
     }
 
     const bindingRequested = assertBindingRequestContract(deploymentPackage);
@@ -917,13 +982,30 @@ async function prepareLwcValidationBindingGate({
             resolveOptionalPinnedSourceCommitSha(deploymentPackage);
 
         if (workspaceSourceCommitSha && deploymentMode === 'DEPLOY') {
+            const {
+                assertOrdinaryPinnedRecordNotRestored
+            } = require('./deploymentRestoredSourceAdmission.service');
+
+            assertOrdinaryPinnedRecordNotRestored(deploymentPackage);
             assertPinnedSourceValidationRecordMatches(
                 deploymentPackage,
                 workspaceSourceCommitSha
             );
         } else if (
-            workspaceSourceCommitSha &&
+            deploymentMode === 'DEPLOY' &&
             deploymentPackage.validatedValidationId
+        ) {
+            const {
+                assertOrdinaryPinnedRecordNotRestored
+            } = require('./deploymentRestoredSourceAdmission.service');
+
+            assertOrdinaryPinnedRecordNotRestored(deploymentPackage);
+        }
+
+        if (
+            workspaceSourceCommitSha &&
+            deploymentPackage.validatedValidationId &&
+            deploymentMode !== 'DEPLOY'
         ) {
             throw new DeploymentLwcBindingError(
                 BINDING_ERROR.INVALID_LWC_BINDING,
@@ -1125,5 +1207,6 @@ module.exports = {
     resolveAuthoritativeObservedRemoteHead,
     canonicalRepoIdentity,
     normalizeHexLower,
-    isGitObjectId
+    isGitObjectId,
+    normalizeApexMergeBindingIdentity
 };

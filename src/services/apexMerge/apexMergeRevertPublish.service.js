@@ -34,6 +34,19 @@ const REVERT_STATE = Object.freeze({
     IN_PROGRESS: 'IN_PROGRESS'
 });
 
+function withRevertRemoteEvidence(
+    result,
+    observedRemoteHeadSha,
+    { freshRemoteVerification = true, idempotent = false } = {}
+) {
+    return {
+        ...result,
+        observedRemoteHeadSha: observedRemoteHeadSha || null,
+        freshRemoteVerification: freshRemoteVerification === true,
+        idempotent: idempotent === true
+    };
+}
+
 function buildRevertUnits(session) {
     const publish = session.publish;
 
@@ -196,15 +209,19 @@ async function tryIdempotentRevert({
         }
     }
 
-    return {
-        revertState: REVERT_STATE.REVERTED,
-        revertCommitSha:
-            existingRevert.revertCommitSha ||
-            (existingRevert.noGitCommit ? null : remoteHead),
-        revertedAt: existingRevert.revertedAt,
-        revertedClasses: existingRevert.revertedClasses,
-        noGitCommit: existingRevert.noGitCommit === true
-    };
+    return withRevertRemoteEvidence(
+        {
+            revertState: REVERT_STATE.REVERTED,
+            revertCommitSha:
+                existingRevert.revertCommitSha ||
+                (existingRevert.noGitCommit ? null : remoteHead),
+            revertedAt: existingRevert.revertedAt,
+            revertedClasses: existingRevert.revertedClasses,
+            noGitCommit: existingRevert.noGitCommit === true
+        },
+        remoteHead,
+        { freshRemoteVerification: false, idempotent: true }
+    );
 }
 
 async function reconcileRevertPushOutcome({
@@ -361,17 +378,21 @@ async function verifyLegacyNoChangePublicationEvidence(
     return true;
 }
 
-function buildNoOpRevertResult(revertUnits) {
-    return {
-        revertState: REVERT_STATE.REVERTED,
-        revertCommitSha: null,
-        revertedAt: new Date().toISOString(),
-        revertedClasses: revertUnits.map((unit) => ({
-            metadataName: unit.metadataName,
-            filePath: unit.filePath
-        })),
-        noGitCommit: true
-    };
+function buildNoOpRevertResult(revertUnits, observedRemoteHeadSha) {
+    return withRevertRemoteEvidence(
+        {
+            revertState: REVERT_STATE.REVERTED,
+            revertCommitSha: null,
+            revertedAt: new Date().toISOString(),
+            revertedClasses: revertUnits.map((unit) => ({
+                metadataName: unit.metadataName,
+                filePath: unit.filePath
+            })),
+            noGitCommit: true
+        },
+        observedRemoteHeadSha,
+        { freshRemoteVerification: true }
+    );
 }
 
 /**
@@ -477,7 +498,7 @@ async function revertMethodMergeInRepo({
                 revertUnits
             ))
         ) {
-            return buildNoOpRevertResult(revertUnits);
+            return buildNoOpRevertResult(revertUnits, remoteHead);
         }
 
         if (publishNoGitCommit === true) {
@@ -534,7 +555,7 @@ async function revertMethodMergeInRepo({
             revertUnits
         )
     ) {
-        return buildNoOpRevertResult(revertUnits);
+        return buildNoOpRevertResult(revertUnits, remoteHead);
     }
 
     const prePublishContents = new Map();
@@ -619,16 +640,20 @@ async function revertMethodMergeInRepo({
                     revertUnits
                 )
             ) {
-                return {
-                    revertState: REVERT_STATE.REVERTED,
-                    revertCommitSha: headAfterNoopCommit,
-                    revertedAt: new Date().toISOString(),
-                    revertedClasses: revertUnits.map((unit) => ({
-                        metadataName: unit.metadataName,
-                        filePath: unit.filePath
-                    })),
-                    noGitCommit: true
-                };
+                return withRevertRemoteEvidence(
+                    {
+                        revertState: REVERT_STATE.REVERTED,
+                        revertCommitSha: headAfterNoopCommit,
+                        revertedAt: new Date().toISOString(),
+                        revertedClasses: revertUnits.map((unit) => ({
+                            metadataName: unit.metadataName,
+                            filePath: unit.filePath
+                        })),
+                        noGitCommit: true
+                    },
+                    headAfterNoopCommit,
+                    { freshRemoteVerification: true }
+                );
             }
 
             throw new ApexMergeError(
@@ -688,16 +713,20 @@ async function revertMethodMergeInRepo({
         }).catch(() => null);
 
         if (reconciledSha) {
-            return {
-                revertState: REVERT_STATE.REVERTED,
-                revertCommitSha: reconciledSha,
-                revertedAt: new Date().toISOString(),
-                revertedClasses: revertUnits.map((unit) => ({
-                    metadataName: unit.metadataName,
-                    filePath: unit.filePath
-                })),
-                noGitCommit: false
-            };
+            return withRevertRemoteEvidence(
+                {
+                    revertState: REVERT_STATE.REVERTED,
+                    revertCommitSha: reconciledSha,
+                    revertedAt: new Date().toISOString(),
+                    revertedClasses: revertUnits.map((unit) => ({
+                        metadataName: unit.metadataName,
+                        filePath: unit.filePath
+                    })),
+                    noGitCommit: false
+                },
+                reconciledSha,
+                { freshRemoteVerification: true }
+            );
         }
 
         logMethodPublishGitFailure(
@@ -745,16 +774,20 @@ async function revertMethodMergeInRepo({
         }
     }
 
-    return {
-        revertState: REVERT_STATE.REVERTED,
-        revertCommitSha,
-        revertedAt: new Date().toISOString(),
-        revertedClasses: revertUnits.map((unit) => ({
-            metadataName: unit.metadataName,
-            filePath: unit.filePath
-        })),
-        noGitCommit: false
-    };
+    return withRevertRemoteEvidence(
+        {
+            revertState: REVERT_STATE.REVERTED,
+            revertCommitSha,
+            revertedAt: new Date().toISOString(),
+            revertedClasses: revertUnits.map((unit) => ({
+                metadataName: unit.metadataName,
+                filePath: unit.filePath
+            })),
+            noGitCommit: false
+        },
+        remoteHeadAfterPush,
+        { freshRemoteVerification: true }
+    );
 }
 
 async function revertMethodMergeSession(session) {

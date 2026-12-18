@@ -63,6 +63,10 @@ function buildApexGitWorkspaceStatus(session) {
         session?.manifest?.deploymentEvidenceSuperseded === true ||
         revert.revertState === 'REVERTED';
     const revertTerminal = revert.revertState === 'REVERTED';
+    const freshRevertObservation = revert.freshRemoteVerification === true;
+    const observedRemoteHeadSha = freshRevertObservation
+        ? revert.observedRemoteHeadSha || revert.revertCommitSha || null
+        : null;
 
     return {
         mergeKind: 'APEX',
@@ -72,22 +76,29 @@ function buildApexGitWorkspaceStatus(session) {
         revertOutcome: revert.revertState || 'NOT_REVERTED',
         publishedCommitSha: publish.publishedCommitSha || null,
         revertCommitSha: revert.revertCommitSha ?? null,
-        observedRemoteHeadSha:
-            revert.revertCommitSha ||
-            publish.publishedCommitSha ||
-            null,
+        observedRemoteHeadSha,
         affectedClassCount: (publish.publishedClasses || []).length,
         gitCommitCreated:
             publish.publishState === 'PUBLISHED' && publishNoGitCommit !== true,
         noGitChangesRequired: publishNoGitCommit === true,
         revertNoGitCommit: revert.noGitCommit === true,
         remoteVerificationSucceeded:
-            revertTerminal && Boolean(revert.revertCommitSha || revert.noGitCommit === true)
-                ? true
-                : publish.publishState === 'PUBLISHED' &&
-                  Boolean(publish.publishedCommitSha),
-        verificationScope: revertTerminal ? 'publication_revert_terminal' : null,
-        historicalResponseOnly: revertTerminal,
+            revertTerminal && freshRevertObservation
+                ? Boolean(observedRemoteHeadSha)
+                : revertTerminal && Boolean(revert.revertCommitSha || revert.noGitCommit === true)
+                  ? true
+                  : publish.publishState === 'PUBLISHED' &&
+                    Boolean(publish.publishedCommitSha),
+        verificationScope: revertTerminal
+            ? freshRevertObservation
+                ? 'fresh_remote_observation'
+                : 'publication_revert_terminal'
+            : null,
+        historicalResponseOnly:
+            revertTerminal &&
+            (revert.noGitCommit !== true ||
+                !freshRevertObservation ||
+                revert.idempotent === true),
         deploymentEvidenceSuperseded,
         revertTerminal,
         publishedClasses: (publish.publishedClasses || []).map((entry) => ({

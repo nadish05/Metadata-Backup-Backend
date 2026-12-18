@@ -270,7 +270,13 @@ async function performApexReadOnlyVerification(session, verification) {
         };
     }
 
-    if (!operation.publishedCommitSha) {
+    const isRevert = operation.operationType === 'REVERT';
+    const publishPinSha = operation.publishedCommitSha || null;
+
+    if (
+        !publishPinSha &&
+        !(isRevert && operation.state === 'CONFIRMED' && operation.observedRemoteHeadSha)
+    ) {
         return {
             recoveryVerificationResult: {
                 performedAt: new Date().toISOString(),
@@ -285,14 +291,60 @@ async function performApexReadOnlyVerification(session, verification) {
     }
 
     let verifiedAll = true;
+    let observedRemoteHeadSha = null;
 
     await withFetchedRepository(session.repoUrl, async ({ repoPath }) => {
-        const remoteHead = await revParseOriginHead(
+        observedRemoteHeadSha = await revParseOriginHead(
             repoPath,
             session.sourceBranch
         );
 
-        if (remoteHead !== operation.publishedCommitSha) {
+        if (isRevert) {
+            if (publishPinSha && observedRemoteHeadSha !== publishPinSha) {
+                verifiedAll = false;
+                return;
+            }
+
+            const prePublishSha =
+                session.inputMergePins?.sourceHeadSha ||
+                session.gitPins?.sourceHeadSha ||
+                null;
+
+            for (const metadataName of operation.metadataNames || []) {
+                const unit = (session.classes || []).find(
+                    (entry) => entry.metadataName === metadataName
+                );
+                const filePath = unit?.filePath;
+
+                if (!filePath || !prePublishSha) {
+                    verifiedAll = false;
+                    continue;
+                }
+
+                const atHead = await showBlobAtRef(
+                    repoPath,
+                    observedRemoteHeadSha,
+                    filePath
+                );
+                const prePublish = await showBlobAtRef(
+                    repoPath,
+                    prePublishSha,
+                    filePath
+                );
+
+                if (
+                    !atHead.exists ||
+                    !prePublish.exists ||
+                    sha256Utf8(atHead.content) !== sha256Utf8(prePublish.content)
+                ) {
+                    verifiedAll = false;
+                }
+            }
+
+            return;
+        }
+
+        if (observedRemoteHeadSha !== publishPinSha) {
             verifiedAll = false;
             return;
         }
@@ -309,7 +361,7 @@ async function performApexReadOnlyVerification(session, verification) {
                 continue;
             }
 
-            const blob = await showBlobAtRef(repoPath, remoteHead, filePath);
+            const blob = await showBlobAtRef(repoPath, observedRemoteHeadSha, filePath);
 
             if (!blob.exists || sha256Utf8(blob.content) !== expectedSha) {
                 verifiedAll = false;
@@ -317,8 +369,8 @@ async function performApexReadOnlyVerification(session, verification) {
         }
     });
 
-  const outcomeClassification = verifiedAll
-        ? operation.operationType === 'REVERT'
+    const outcomeClassification = verifiedAll
+        ? isRevert
             ? APEX_RECOVERY_OUTCOME.CONFIRMED_REVERT
             : APEX_RECOVERY_OUTCOME.CONFIRMED_PUBLICATION
         : APEX_RECOVERY_OUTCOME.UNCERTAIN;
@@ -331,7 +383,7 @@ async function performApexReadOnlyVerification(session, verification) {
             authoritativeTerminalResolution: verifiedAll,
             remoteObservationPerformed: true,
             outcomeClassification,
-            observedRemoteHeadSha: operation.publishedCommitSha,
+            observedRemoteHeadSha,
             operationConfirmed: verifiedAll,
             bindablePublicationEvidence: false
         }
