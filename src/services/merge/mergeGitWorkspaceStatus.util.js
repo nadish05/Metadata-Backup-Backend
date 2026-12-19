@@ -2,6 +2,65 @@
 
 const { LWC_PUBLISH_STATE, LWC_REVERT_STATE } = require('../lwcMerge/lwcMergePublish.state');
 
+function resolveLwcPublicationFreshRemoteEvidence(publication) {
+    const reconciliation = publication?.reconciliation || {};
+    const fresh =
+        publication?.freshRemoteVerification === true &&
+        publication?.verificationScope !== 'historical_stored_evidence' &&
+        publication?.verificationScope !== 'post_attempt_reconciliation';
+
+    const pathsVerified =
+        publication?.currentPathsVerified === true ||
+        reconciliation.currentPathsVerified === true;
+
+    const remoteVerified =
+        fresh && reconciliation.remoteMutationProven === true && pathsVerified;
+
+    const observedRemoteHeadSha =
+        publication?.observedRemoteHeadSha ||
+        reconciliation.observedRemoteHeadSha ||
+        null;
+
+    return {
+        fresh,
+        remoteVerified,
+        observedRemoteHeadSha,
+        verificationScope: publication?.verificationScope || null
+    };
+}
+
+function resolveLwcRevertFreshRemoteEvidence(publication, { idempotent = false } = {}) {
+    const revertReconciliation = publication?.revertReconciliation || {};
+    const fresh =
+        !idempotent &&
+        publication?.revertFreshRemoteVerification === true &&
+        publication?.verificationScope !== 'historical_stored_evidence' &&
+        publication?.verificationScope !== 'post_attempt_reconciliation';
+
+    const pathsVerified =
+        publication?.revertCurrentPathsVerified === true ||
+        revertReconciliation.currentPathsVerified === true;
+
+    const observedRemoteHeadSha = fresh
+        ? publication?.revertObservedRemoteHeadSha ||
+          revertReconciliation.observedRemoteHeadSha ||
+          null
+        : null;
+
+    const remoteVerified =
+        fresh &&
+        Boolean(observedRemoteHeadSha) &&
+        revertReconciliation.remoteMutationProven === true &&
+        pathsVerified;
+
+    return {
+        fresh,
+        remoteVerified,
+        observedRemoteHeadSha,
+        verificationScope: fresh ? publication?.verificationScope || 'fresh_remote_observation' : null
+    };
+}
+
 function buildLwcGitWorkspaceStatus(session, { idempotent = false } = {}) {
     const publication = session?.publication || {};
 
@@ -18,16 +77,48 @@ function buildLwcGitWorkspaceStatus(session, { idempotent = false } = {}) {
         LWC_REVERT_STATE.REVERT_OUTCOME_UNKNOWN
     ].includes(publication.revertState);
 
-    const fresh =
-        publication.freshRemoteVerification === true &&
-        publication.verificationScope !== 'historical_stored_evidence';
+    const revertSucceeded =
+        publication.revertState === LWC_REVERT_STATE.REVERTED;
+    const publishEvidence = resolveLwcPublicationFreshRemoteEvidence(publication);
+    const revertEvidence = resolveLwcRevertFreshRemoteEvidence(publication, {
+        idempotent
+    });
 
-    const pathsVerified =
-        publication.currentPathsVerified === true ||
-        publication.reconciliation?.currentPathsVerified === true;
+    let observedRemoteHeadSha = null;
+    let remoteVerificationSucceeded = false;
+    let verificationScope = null;
+    let historicalResponseOnly = true;
 
-    const remoteVerified =
-        fresh && publication.reconciliation?.remoteMutationProven === true && pathsVerified;
+    if (revertTerminal) {
+        if (revertSucceeded && revertEvidence.fresh) {
+            observedRemoteHeadSha = revertEvidence.observedRemoteHeadSha;
+            remoteVerificationSucceeded = revertEvidence.remoteVerified;
+            verificationScope = revertEvidence.verificationScope;
+            historicalResponseOnly = false;
+        } else if (
+            revertSucceeded &&
+            !revertEvidence.fresh &&
+            (publication.revertNoGitCommit === true ||
+                publication.revertCommitSha ||
+                publication.revertReconciliation?.remoteMutationProven === true)
+        ) {
+            observedRemoteHeadSha = null;
+            remoteVerificationSucceeded = false;
+            verificationScope = 'publication_revert_terminal';
+            historicalResponseOnly = true;
+        } else {
+            observedRemoteHeadSha = null;
+            remoteVerificationSucceeded = false;
+            verificationScope = publication.verificationScope || null;
+            historicalResponseOnly = true;
+        }
+    } else {
+        observedRemoteHeadSha = publishEvidence.observedRemoteHeadSha;
+        remoteVerificationSucceeded = publishEvidence.remoteVerified;
+        verificationScope = publishEvidence.verificationScope;
+        historicalResponseOnly =
+            publication.freshRemoteVerification === false || idempotent === true;
+    }
 
     return {
         mergeKind: 'LWC',
@@ -37,18 +128,15 @@ function buildLwcGitWorkspaceStatus(session, { idempotent = false } = {}) {
         revertOutcome: publication.revertState || LWC_REVERT_STATE.NOT_REVERTED,
         publishedCommitSha: publication.publishedCommitSha || null,
         revertCommitSha: publication.revertCommitSha || null,
-        observedRemoteHeadSha:
-            publication.observedRemoteHeadSha ||
-            publication.reconciliation?.observedRemoteHeadSha ||
-            null,
+        observedRemoteHeadSha,
         affectedPathCount: (publication.changedPaths || []).length,
         gitCommitCreated:
             publication.publishState === LWC_PUBLISH_STATE.PUBLISHED,
         noGitChangesRequired:
             publication.publishState === LWC_PUBLISH_STATE.NO_CHANGES,
-        remoteVerificationSucceeded: remoteVerified,
-        verificationScope: publication.verificationScope || null,
-        historicalResponseOnly: publication.freshRemoteVerification === false || idempotent === true,
+        remoteVerificationSucceeded,
+        verificationScope,
+        historicalResponseOnly,
         publishTerminal,
         revertTerminal
     };
@@ -114,5 +202,7 @@ function buildApexGitWorkspaceStatus(session) {
 
 module.exports = {
     buildLwcGitWorkspaceStatus,
-    buildApexGitWorkspaceStatus
+    buildApexGitWorkspaceStatus,
+    resolveLwcRevertFreshRemoteEvidence,
+    resolveLwcPublicationFreshRemoteEvidence
 };

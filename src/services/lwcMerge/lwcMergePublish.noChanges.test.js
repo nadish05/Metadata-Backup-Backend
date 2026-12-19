@@ -346,6 +346,12 @@ async function main() {
             );
             assert.strictEqual(revert1.publication.revertCommitSha, null);
             assert.strictEqual(revert1.publication.revertNoGitCommit, true);
+            assert.strictEqual(
+                revert1.publication.revertObservedRemoteHeadSha,
+                sourceBefore
+            );
+            assert.strictEqual(revert1.gitWorkspaceStatus.observedRemoteHeadSha, sourceBefore);
+            assert.strictEqual(revert1.publication.observedRemoteHeadSha, sourceBefore);
 
             const revert2 = await revertLwcMergePublication(
                 sessionId,
@@ -357,6 +363,9 @@ async function main() {
                 LWC_REVERT_STATE.REVERTED
             );
             assert.strictEqual(revert2.idempotent, true);
+            assert.strictEqual(revert2.publication.revertFreshRemoteVerification, false);
+            assert.strictEqual(revert2.gitWorkspaceStatus.observedRemoteHeadSha, null);
+            assert.strictEqual(revert2.gitWorkspaceStatus.historicalResponseOnly, true);
             assert.strictEqual(
                 await revParse(repo.clonePath, 'origin/source'),
                 sourceBefore

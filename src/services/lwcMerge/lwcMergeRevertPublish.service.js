@@ -192,12 +192,34 @@ async function revertLwcMergeInRepo(
     const preRevertHeadSha = remoteHead;
 
     if (!pathInventory.length) {
+        const verificationInventory = session.publication?.pathInventory || [];
+
+        if (verificationInventory.length) {
+            await assertPublishedPathsUnchanged(
+                repoPath,
+                remoteHead,
+                verificationInventory,
+                git
+            );
+        }
+
+        const noGitReconciliation = {
+            observedRemoteHeadSha: remoteHead,
+            currentPathsVerified: true,
+            remoteMutationProven: true,
+            candidateRelationship: 'NO_OP_REVERT'
+        };
+
         return {
             revertState: LWC_REVERT_STATE.REVERTED,
             revertCommitSha: null,
+            observedRemoteHeadSha: remoteHead,
             revertedAt: new Date().toISOString(),
             noGitCommit: true,
-            idempotent: true
+            revertReconciliation: noGitReconciliation,
+            currentPathsVerified: true,
+            freshRemoteVerification: true,
+            verificationScope: 'fresh_remote_observation'
         };
     }
 
@@ -290,11 +312,23 @@ async function revertLwcMergeInRepo(
     }
 
     if (!pathsToStage.length) {
+        const noGitReconciliation = {
+            observedRemoteHeadSha: remoteHead,
+            currentPathsVerified: true,
+            remoteMutationProven: true,
+            candidateRelationship: 'NO_OP_REVERT'
+        };
+
         return {
             revertState: LWC_REVERT_STATE.REVERTED,
             revertCommitSha: null,
+            observedRemoteHeadSha: remoteHead,
             revertedAt: new Date().toISOString(),
-            noGitCommit: true
+            noGitCommit: true,
+            revertReconciliation: noGitReconciliation,
+            currentPathsVerified: true,
+            freshRemoteVerification: true,
+            verificationScope: 'fresh_remote_observation'
         };
     }
 
@@ -469,13 +503,14 @@ async function revertLwcMergeInRepo(
     return {
         revertState: LWC_REVERT_STATE.REVERTED,
         revertCommitSha: localHead,
-        observedRemoteHeadSha:
-            reconciliation.observedRemoteHeadSha || localHead,
+        observedRemoteHeadSha: reconciliation.observedRemoteHeadSha || null,
         revertedAt: new Date().toISOString(),
         revertedPaths: pathsToStage,
         attemptEvidence,
         revertReconciliation: reconciliation,
-        currentPathsVerified: true
+        currentPathsVerified: true,
+        freshRemoteVerification: true,
+        verificationScope: 'fresh_remote_observation'
     };
 }
 

@@ -1122,6 +1122,20 @@ async function main() {
                     LWC_REVERT_STATE.REVERTED
                 );
                 assert.ok(revert.publication.revertCommitSha);
+                assert.strictEqual(
+                    revert.publication.observedRemoteHeadSha,
+                    revert.publication.publishedCommitSha
+                );
+                assert.strictEqual(
+                    revert.publication.revertObservedRemoteHeadSha,
+                    revert.gitWorkspaceStatus.observedRemoteHeadSha
+                );
+                assert.notStrictEqual(
+                    revert.publication.publishedCommitSha,
+                    revert.publication.revertObservedRemoteHeadSha
+                );
+                assert.strictEqual(revert.gitWorkspaceStatus.remoteVerificationSucceeded, true);
+                assert.strictEqual(revert.gitWorkspaceStatus.historicalResponseOnly, false);
 
                 const cssReverted = await showBlobSha(
                     repo.clonePath,

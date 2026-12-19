@@ -232,16 +232,27 @@ function buildLwcPublicationRecovery(session, extras = {}) {
             publicationId: publication?.publicationId || null,
             publishedCommitSha: publication?.publishedCommitSha || null,
             revertCommitSha: publication?.revertCommitSha || null,
-            observedRemoteHeadSha: publication?.observedRemoteHeadSha || null,
+            observedRemoteHeadSha:
+                publication?.revertState === LWC_REVERT_STATE.REVERTED
+                    ? publication?.revertObservedRemoteHeadSha ||
+                      publication?.revertReconciliation?.observedRemoteHeadSha ||
+                      null
+                    : publication?.observedRemoteHeadSha || null,
             changedPathCount: (publication?.changedPaths || []).length
         },
         evidence: {
             source: 'SESSION_CACHE',
             verificationScope: publication?.verificationScope || null,
-            freshRemoteVerification: publication?.freshRemoteVerification === true,
+            freshRemoteVerification:
+                publication?.revertState === LWC_REVERT_STATE.REVERTED
+                    ? publication?.revertFreshRemoteVerification === true
+                    : publication?.freshRemoteVerification === true,
             currentPathsVerified:
-                publication?.currentPathsVerified === true ||
-                publication?.reconciliation?.currentPathsVerified === true,
+                publication?.revertState === LWC_REVERT_STATE.REVERTED
+                    ? publication?.revertCurrentPathsVerified === true ||
+                      publication?.revertReconciliation?.currentPathsVerified === true
+                    : publication?.currentPathsVerified === true ||
+                      publication?.reconciliation?.currentPathsVerified === true,
             pathInventoryDigest: publication?.pathInventory
                 ? digestPathInventory(publication.pathInventory)
                 : null
@@ -543,29 +554,54 @@ async function performLwcReadOnlyVerification(session, verification) {
 
     const verifiedPublicationPreview = defensiveCopyPublication({
         ...publication,
-        observedRemoteHeadSha:
-            reconciliation?.observedRemoteHeadSha || publication.observedRemoteHeadSha,
+        observedRemoteHeadSha: isRevert
+            ? publication.observedRemoteHeadSha
+            : reconciliation?.observedRemoteHeadSha || publication.observedRemoteHeadSha,
+        revertObservedRemoteHeadSha: isRevert
+            ? reconciliation?.observedRemoteHeadSha ||
+              publication.revertObservedRemoteHeadSha ||
+              null
+            : publication.revertObservedRemoteHeadSha,
         reconciliation: isRevert
             ? publication.reconciliation
             : reconciliation,
         revertReconciliation: isRevert ? reconciliation : publication.revertReconciliation,
         freshRemoteVerification: false,
+        revertFreshRemoteVerification: false,
         verificationScope: 'read_only_remote_observation_pending_evaluation'
     });
 
     const provisional = defensiveCopyPublication({
         ...publication,
-        observedRemoteHeadSha:
-            reconciliation?.observedRemoteHeadSha || publication.observedRemoteHeadSha,
+        observedRemoteHeadSha: isRevert
+            ? publication.observedRemoteHeadSha
+            : reconciliation?.observedRemoteHeadSha || publication.observedRemoteHeadSha,
+        revertObservedRemoteHeadSha: isRevert
+            ? reconciliation?.observedRemoteHeadSha || null
+            : publication.revertObservedRemoteHeadSha,
+        revertFreshRemoteVerification: isRevert
+            ? reconciliation?.remoteMutationProven === true &&
+              reconciliation?.currentPathsVerified === true
+            : publication.revertFreshRemoteVerification === true,
+        revertCurrentPathsVerified: isRevert
+            ? reconciliation?.currentPathsVerified === true
+            : publication.revertCurrentPathsVerified === true,
         reconciliation: isRevert ? publication.reconciliation : reconciliation,
         revertReconciliation: isRevert ? reconciliation : publication.revertReconciliation,
-        currentPathsVerified: reconciliation?.currentPathsVerified === true,
-        freshRemoteVerification: true,
+        currentPathsVerified: isRevert
+            ? publication.currentPathsVerified
+            : reconciliation?.currentPathsVerified === true,
+        freshRemoteVerification: isRevert
+            ? false
+            : reconciliation?.remoteMutationProven === true &&
+              reconciliation?.currentPathsVerified === true,
         verificationScope: 'read_only_remote_observation'
     });
 
     const bindablePublicationEvidence = evaluateBindable(provisional);
-    const freshRemoteVerification = bindablePublicationEvidence;
+    const freshRemoteVerification = isRevert
+        ? provisional.revertFreshRemoteVerification === true
+        : bindablePublicationEvidence;
 
     return {
         recoveryVerificationResult: {

@@ -1286,6 +1286,7 @@ async function revertLwcMergePublication(lwcMergeSessionId, body = {}) {
                 publication: {
                     ...historical,
                     freshRemoteVerification: false,
+                    revertFreshRemoteVerification: false,
                     verificationScope: 'historical_stored_evidence'
                 },
                 gitWorkspaceStatus: buildLwcGitWorkspaceStatus(session, {
@@ -1335,6 +1336,22 @@ async function revertLwcMergePublication(lwcMergeSessionId, body = {}) {
                         })
                 );
 
+                const revertReconciliation = revertResult.revertReconciliation
+                    ? defensiveCopyPublication(revertResult.revertReconciliation)
+                    : null;
+                const revertFreshRemoteVerification =
+                    revertResult.freshRemoteVerification === true &&
+                    revertResult.verificationScope !== 'historical_stored_evidence';
+                const revertObservedRemoteHeadSha = revertFreshRemoteVerification
+                    ? revertResult.observedRemoteHeadSha ||
+                      revertReconciliation?.observedRemoteHeadSha ||
+                      null
+                    : null;
+                const revertVerificationScope = revertFreshRemoteVerification
+                    ? revertResult.verificationScope || 'fresh_remote_observation'
+                    : revertResult.verificationScope ||
+                      'historical_stored_evidence';
+
                 const publication = defensiveCopyPublication({
                     ...patched.publication,
                     revertState: revertResult.revertState,
@@ -1344,14 +1361,16 @@ async function revertLwcMergePublication(lwcMergeSessionId, body = {}) {
                     revertAttemptEvidence: revertResult.attemptEvidence
                         ? defensiveCopyPublication(revertResult.attemptEvidence)
                         : patched.publication?.revertAttemptEvidence || null,
-                    revertReconciliation: revertResult.revertReconciliation
-                        ? defensiveCopyPublication(revertResult.revertReconciliation)
-                        : null,
+                    revertReconciliation,
+                    revertObservedRemoteHeadSha,
+                    revertFreshRemoteVerification,
+                    revertCurrentPathsVerified:
+                        revertResult.currentPathsVerified === true ||
+                        revertReconciliation?.currentPathsVerified === true,
                     revertOperationId:
                         patched.publication?.revertOperationId || null,
-                    freshRemoteVerification: revertResult.freshRemoteVerification !== false,
-                    verificationScope:
-                        revertResult.verificationScope || 'fresh_remote_observation',
+                    freshRemoteVerification: revertFreshRemoteVerification,
+                    verificationScope: revertVerificationScope,
                     publishInProgress: false
                 });
 
@@ -1396,6 +1415,8 @@ async function revertLwcMergePublication(lwcMergeSessionId, body = {}) {
                             current?.publication?.revertCommitSha ||
                             null,
                         freshRemoteVerification: false,
+                        revertFreshRemoteVerification: false,
+                        revertObservedRemoteHeadSha: null,
                         verificationScope: 'post_attempt_reconciliation'
                     }),
                     revision: expectedRevision + 1
