@@ -466,7 +466,44 @@ function assertLwcSessionIdentity(session, deploymentPackage, verifiedOrgId) {
     return session;
 }
 
-function assertApexSessionIdentity(session, deploymentPackage, verifiedOrgId) {
+function assertApexSessionAdmissibleStatus(session, apexRole) {
+    if (!session.manifest) {
+        throw restoredSourceError(
+            RESTORED_SOURCE_ERROR.SESSION_NOT_SEALED,
+            'Apex merge session is not sealed.'
+        );
+    }
+
+    if (apexRole === PUBLICATION_ROLE.REVERTED) {
+        if (
+            session.status !== APEX_SESSION_STATUS.SEALED &&
+            session.status !== APEX_SESSION_STATUS.REVERTED
+        ) {
+            throw restoredSourceError(
+                RESTORED_SOURCE_ERROR.SESSION_NOT_SEALED,
+                'Apex merge session is not sealed.',
+                { status: session.status || null, apexRole }
+            );
+        }
+
+        return;
+    }
+
+    if (session.status !== APEX_SESSION_STATUS.SEALED) {
+        throw restoredSourceError(
+            RESTORED_SOURCE_ERROR.SESSION_NOT_SEALED,
+            'Apex merge session is not sealed.',
+            { status: session.status || null, apexRole: apexRole || null }
+        );
+    }
+}
+
+function assertApexSessionIdentity(
+    session,
+    deploymentPackage,
+    verifiedOrgId,
+    { apexRole = null } = {}
+) {
     if (!session) {
         throw restoredSourceError(
             RESTORED_SOURCE_ERROR.SESSION_NOT_FOUND,
@@ -474,12 +511,7 @@ function assertApexSessionIdentity(session, deploymentPackage, verifiedOrgId) {
         );
     }
 
-    if (session.status !== APEX_SESSION_STATUS.SEALED || !session.manifest) {
-        throw restoredSourceError(
-            RESTORED_SOURCE_ERROR.SESSION_NOT_SEALED,
-            'Apex merge session is not sealed.'
-        );
-    }
+    assertApexSessionAdmissibleStatus(session, apexRole);
 
     if (
         session.ownerVerifiedOrgId &&
@@ -946,7 +978,8 @@ async function verifyRestoredSourceAdmission({
         apexSession = assertApexSessionIdentity(
             getApexSession(restoredSourceAdmission.apexMergeSessionId),
             deploymentPackage,
-            verifiedOrgId
+            verifiedOrgId,
+            { apexRole: restoredSourceAdmission.apexRole }
         );
 
         if (

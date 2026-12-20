@@ -39,7 +39,8 @@ const {
     clearAllSessions: clearApexSessions,
     createSessionRecord: createApexSession,
     sealSession: sealApexSession,
-    updateSession: updateApexSession
+    updateSession: updateApexSession,
+    SESSION_STATUS: APEX_SESSION_STATUS
 } = require('./apexMerge/mergeSession.store');
 const { PUBLISH_STATE: APEX_PUBLISH_STATE } = require('./apexMerge/apexMergePublish.service');
 const { REVERT_STATE: APEX_REVERT_STATE } = require('./apexMerge/apexMergeRevertPublish.service');
@@ -342,20 +343,40 @@ function seedApexRevertedSession() {
 
     const sessionId = session.mergeSessionId;
 
+    const manifestUnits = [
+        {
+            metadataName: 'Foo',
+            filePath: 'force-app/main/default/classes/Foo.cls',
+            metaXmlPath: 'force-app/main/default/classes/Foo.cls-meta.xml',
+            artifacts: {
+                cls: { sha256: POST_HASH },
+                metaXml: { sha256: PRE_HASH }
+            }
+        }
+    ];
+
     sealApexSession(sessionId, {
         mergeManifestId: 'manifest-apex-1',
         mergeSessionId: sessionId,
-        units: [
-            {
-                metadataName: 'Foo',
-                filePath: 'force-app/main/default/classes/Foo.cls',
-                metaXmlPath: 'force-app/main/default/classes/Foo.cls-meta.xml',
-                artifacts: {
-                    cls: { sha256: POST_HASH },
-                    metaXml: { sha256: PRE_HASH }
-                }
-            }
-        ]
+        units: manifestUnits
+    });
+
+    updateApexSession(sessionId, {
+        status: APEX_SESSION_STATUS.REVERTED,
+        manifest: {
+            mergeManifestId: 'manifest-apex-1',
+            mergeSessionId: sessionId,
+            deploymentEvidenceSuperseded: true,
+            supersededAt: '2026-01-01T00:00:00.000Z',
+            supersededReason: 'PUBLICATION_REVERTED',
+            units: manifestUnits
+        },
+        artifactHandoff: {
+            authorized: false,
+            revokedAt: '2026-01-01T00:00:00.000Z',
+            revokeReason: 'PUBLICATION_REVERTED',
+            mergeSessionId: sessionId
+        }
     });
 
     return sessionId;
@@ -422,6 +443,15 @@ function stageApexRestoredTree(headSha = COMMIT_C) {
 
 function stageCombinedSurvivingApexRestoredLwc() {
     stageLwcRestoredTree();
+}
+
+function stageMixedRevertApexRevertedLwcSurvivingTrees() {
+    stageApexRestoredTree();
+    for (const entry of defaultChangedInventory()) {
+        treeMap[`${COMMIT_C}:${entry.relativePath}`] = {
+            sha256: entry.postPublishSha256
+        };
+    }
 }
 
 function seedRestoredValidationRecord(context, sha = COMMIT_C) {
@@ -530,7 +560,7 @@ async function main() {
 
     await run('4 restored apex plus published LWC at one commit', async () => {
         installGitMocks();
-        stageApexRestoredTree();
+        stageMixedRevertApexRevertedLwcSurvivingTrees();
         const apexSessionId = seedApexRevertedSession();
         const lwcSessionId = seedLwcSurvivingSession();
         const pkg = basePackage({
@@ -1183,6 +1213,161 @@ async function main() {
                 generatedDeploymentPackage: null
             }),
             RESTORED_SOURCE_ERROR.SCOPE_MISMATCH
+        );
+    });
+
+    await run(
+        '27 REVERTED apex without terminal revert evidence rejected',
+        async () => {
+            installGitMocks();
+            stageApexRestoredTree();
+            const apexSessionId = seedApexRevertedSession();
+            updateApexSession(apexSessionId, {
+                revert: {
+                    revertState: APEX_REVERT_STATE.REVERTING,
+                    revertCommitSha: null,
+                    noGitCommit: false
+                }
+            });
+            const pkg = basePackage({
+                apexMergeManifest: {
+                    mergeSessionId: apexSessionId,
+                    mergeManifestId: 'manifest-apex-1'
+                },
+                restoredSourceAdmission: restoredAdmission({
+                    apexSessionId,
+                    apexManifestId: 'manifest-apex-1',
+                    lwcRole: PUBLICATION_ROLE.SKIPPED,
+                    apexRole: PUBLICATION_ROLE.REVERTED
+                })
+            });
+            await expectCode(
+                verifyRestoredSourceAdmission({
+                    deploymentPackage: pkg,
+                    refreshToken: 'rt',
+                    instanceUrl: 'https://example.my.salesforce.com',
+                    orgId: '00DTESTORG'
+                }),
+                RESTORED_SOURCE_ERROR.REVERT_NOT_CONFIRMED
+            );
+        }
+    );
+
+    await run(
+        '28 REVERTED apex session with SURVIVING_PUBLICATION role rejected',
+        async () => {
+            installGitMocks();
+            stageMixedRevertApexRevertedLwcSurvivingTrees();
+            const apexSessionId = seedApexRevertedSession();
+            const lwcSessionId = seedLwcRevertedSession();
+            const pkg = basePackage({
+                apexMergeManifest: {
+                    mergeSessionId: apexSessionId,
+                    mergeManifestId: 'manifest-apex-1'
+                },
+                restoredSourceAdmission: restoredAdmission({
+                    lwcSessionId,
+                    apexSessionId,
+                    apexManifestId: 'manifest-apex-1',
+                    lwcRole: PUBLICATION_ROLE.REVERTED,
+                    apexRole: PUBLICATION_ROLE.SURVIVING_PUBLICATION
+                })
+            });
+            await expectCode(
+                verifyRestoredSourceAdmission({
+                    deploymentPackage: pkg,
+                    refreshToken: 'rt',
+                    instanceUrl: 'https://example.my.salesforce.com',
+                    orgId: '00DTESTORG'
+                }),
+                RESTORED_SOURCE_ERROR.SESSION_NOT_SEALED
+            );
+        }
+    );
+
+    await run('29 missing apex manifest rejected', async () => {
+        installGitMocks();
+        stageApexRestoredTree();
+        const apexSessionId = seedApexRevertedSession();
+        updateApexSession(apexSessionId, { manifest: null });
+        const pkg = basePackage({
+            apexMergeManifest: {
+                mergeSessionId: apexSessionId,
+                mergeManifestId: 'manifest-apex-1'
+            },
+            restoredSourceAdmission: restoredAdmission({
+                apexSessionId,
+                apexManifestId: 'manifest-apex-1',
+                lwcRole: PUBLICATION_ROLE.SKIPPED,
+                apexRole: PUBLICATION_ROLE.REVERTED
+            })
+        });
+        await expectCode(
+            verifyRestoredSourceAdmission({
+                deploymentPackage: pkg,
+                refreshToken: 'rt',
+                instanceUrl: 'https://example.my.salesforce.com',
+                orgId: '00DTESTORG'
+            }),
+            RESTORED_SOURCE_ERROR.SESSION_NOT_SEALED
+        );
+    });
+
+    await run('30 missing LWC session returns not found', async () => {
+        installGitMocks();
+        stageMixedRevertApexRevertedLwcSurvivingTrees();
+        const apexSessionId = seedApexRevertedSession();
+        const lwcSessionId = seedLwcSurvivingSession();
+        clearAllSessions();
+        const pkg = basePackage({
+            apexMergeManifest: {
+                mergeSessionId: apexSessionId,
+                mergeManifestId: 'manifest-apex-1'
+            },
+            restoredSourceAdmission: restoredAdmission({
+                lwcSessionId,
+                lwcManifestId: 'manifest-lwc-survive',
+                apexSessionId,
+                apexManifestId: 'manifest-apex-1',
+                lwcRole: PUBLICATION_ROLE.SURVIVING_PUBLICATION,
+                apexRole: PUBLICATION_ROLE.REVERTED
+            })
+        });
+        await expectCode(
+            verifyRestoredSourceAdmission({
+                deploymentPackage: pkg,
+                refreshToken: 'rt',
+                instanceUrl: 'https://example.my.salesforce.com',
+                orgId: '00DTESTORG'
+            }),
+            RESTORED_SOURCE_ERROR.SESSION_NOT_FOUND
+        );
+    });
+
+    await run('31 incorrect apex manifest correlation rejected', async () => {
+        installGitMocks();
+        stageApexRestoredTree();
+        const apexSessionId = seedApexRevertedSession();
+        const pkg = basePackage({
+            apexMergeManifest: {
+                mergeSessionId: apexSessionId,
+                mergeManifestId: 'manifest-wrong'
+            },
+            restoredSourceAdmission: restoredAdmission({
+                apexSessionId,
+                apexManifestId: 'manifest-wrong',
+                lwcRole: PUBLICATION_ROLE.SKIPPED,
+                apexRole: PUBLICATION_ROLE.REVERTED
+            })
+        });
+        await expectCode(
+            verifyRestoredSourceAdmission({
+                deploymentPackage: pkg,
+                refreshToken: 'rt',
+                instanceUrl: 'https://example.my.salesforce.com',
+                orgId: '00DTESTORG'
+            }),
+            RESTORED_SOURCE_ERROR.IDENTITY_MISMATCH
         );
     });
 
