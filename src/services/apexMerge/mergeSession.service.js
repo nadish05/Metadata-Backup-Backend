@@ -362,6 +362,24 @@ function buildPerClassFocusResponse(classes, focusMetadataName) {
     return focus;
 }
 
+function isActiveWorkspaceEditableStatus(status) {
+    return (
+        status === SESSION_STATUS.OPEN ||
+        status === SESSION_STATUS.PREVIEWED ||
+        status === SESSION_STATUS.RESOLVED
+    );
+}
+
+function buildActiveWorkspaceProjection(session) {
+    if (!isActiveWorkspaceEditableStatus(session.status)) {
+        return { classes: [] };
+    }
+
+    return {
+        classes: (session.classes || []).map(mapClassPreviewResponse)
+    };
+}
+
 function normalizeResolutionRequests(body = {}) {
     if (Array.isArray(body.resolutions) && body.resolutions.length) {
         return body.resolutions;
@@ -1131,6 +1149,10 @@ async function readAuthorizedMergeSession(mergeSessionId, body = {}) {
         );
     }
 
+    if (body.activeWorkspace?.requested === true) {
+        response.activeWorkspace = buildActiveWorkspaceProjection(session);
+    }
+
     return response;
 }
 
@@ -1182,6 +1204,7 @@ module.exports = {
     retrieveSealedMergeArtifact,
     mapClassPreviewResponse,
     buildPerClassFocusResponse,
+    buildActiveWorkspaceProjection,
     normalizeResolutionRequests,
     coalesceClassSelectionInput
 };
