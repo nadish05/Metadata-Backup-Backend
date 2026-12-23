@@ -556,6 +556,14 @@ async function previewMergeSession(mergeSessionId, body = {}) {
 
     const mergedClasses = [];
 
+    const mergeEpisodePins =
+        body.useInputMergePinsForMerge === true && session.inputMergePins
+            ? {
+                  sourceHeadSha: session.inputMergePins.sourceHeadSha,
+                  destinationHeadSha: session.inputMergePins.destinationHeadSha
+              }
+            : null;
+
     await withFetchedRepository(session.repoUrl, async ({ repoPath }) => {
         const currentPins = await collectBranchHeads(
             repoPath,
@@ -610,14 +618,16 @@ async function previewMergeSession(mergeSessionId, body = {}) {
                       sourceBranch: session.sourceBranch,
                       destinationBranch: session.destinationBranch,
                       metadataName: unit.metadataName,
-                      filePath: unit.filePath
+                      filePath: unit.filePath,
+                      mergeEpisodePins
                   })
                 : await mergeApexClassFull({
                       repoPath,
                       sourceBranch: session.sourceBranch,
                       destinationBranch: session.destinationBranch,
                       metadataName: unit.metadataName,
-                      filePath: unit.filePath
+                      filePath: unit.filePath,
+                      mergeEpisodePins
                   });
 
             const nextUnit = {

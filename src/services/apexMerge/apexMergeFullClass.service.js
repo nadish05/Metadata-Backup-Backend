@@ -16,6 +16,7 @@ const RESOLUTION_STRATEGIES = Object.freeze({
 });
 const {
     mergeBaseSha,
+    mergeBaseShaForCommitRefs,
     showBlobAtRef,
     threeWayMergeText,
     hasConflictMarkers
@@ -108,18 +109,25 @@ async function mergeApexClassFull({
     sourceBranch,
     destinationBranch,
     metadataName,
-    filePath = null
+    filePath = null,
+    mergeEpisodePins = null
 } = {}) {
     const clsPath = filePath || defaultClassPath(metadataName);
     const metaPath = companionMetaPath(clsPath);
-    const sourceRef = `origin/${String(sourceBranch).replace(/^origin\//, '')}`;
-    const destinationRef = `origin/${String(destinationBranch).replace(/^origin\//, '')}`;
+    const sourceRef = mergeEpisodePins?.sourceHeadSha
+        ? String(mergeEpisodePins.sourceHeadSha).trim()
+        : `origin/${String(sourceBranch).replace(/^origin\//, '')}`;
+    const destinationRef = mergeEpisodePins?.destinationHeadSha
+        ? String(mergeEpisodePins.destinationHeadSha).trim()
+        : `origin/${String(destinationBranch).replace(/^origin\//, '')}`;
 
-    const mergeBase = await mergeBaseSha(
-        repoPath,
-        sourceBranch,
-        destinationBranch
-    );
+    const mergeBase = mergeEpisodePins?.sourceHeadSha
+        ? await mergeBaseShaForCommitRefs(
+              repoPath,
+              mergeEpisodePins.sourceHeadSha,
+              mergeEpisodePins.destinationHeadSha
+          )
+        : await mergeBaseSha(repoPath, sourceBranch, destinationBranch);
 
     const clsMerge = await mergeSingleFile({
         repoPath,

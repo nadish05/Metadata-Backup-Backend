@@ -245,31 +245,66 @@ function buildApexPublicationRecovery(session, extras = {}) {
     };
 }
 
-async function performApexReadOnlyVerification(session, verification) {
-    const operation = findApexOperation(session, verification);
+function buildVerifiedPublicationOperationFromEnvelope(envelope = {}) {
+    const salesforceIntentId = String(envelope.salesforceIntentId || '').trim();
+    const backendOperationId = String(envelope.backendOperationId || '').trim();
+    const publishedCommitSha = String(envelope.publishedCommitSha || '').trim();
+    const metadataNames = Array.isArray(envelope.metadataNames)
+        ? envelope.metadataNames.map((name) => String(name || '').trim()).filter(Boolean)
+        : [];
 
-    if (!operation) {
+    if (!salesforceIntentId || !backendOperationId) {
         throw new ApexMergeError(
-            MERGE_ERROR.RECOVERY_OPERATION_NOT_FOUND,
-            'No stored Apex operation matches the recovery request.'
+            MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+            'Publication envelope requires salesforceIntentId and backendOperationId.',
+            { field: 'publicationEnvelope' }
         );
     }
 
-    assertExactApexRecoveryIdentity(session, operation, verification);
-
-    if (operation.state === 'IN_PROGRESS') {
-        return {
-            recoveryVerificationResult: {
-                performedAt: new Date().toISOString(),
-                freshRemoteVerification: false,
-                authoritativeTerminalResolution: false,
-                remoteObservationPerformed: false,
-                outcomeClassification: APEX_RECOVERY_OUTCOME.IN_PROGRESS,
-                reason: 'ACTIVE_OPERATION_IN_PROGRESS'
-            }
-        };
+    if (!publishedCommitSha || !metadataNames.length) {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+            'Publication envelope requires publishedCommitSha and metadataNames.',
+            { field: 'publicationEnvelope' }
+        );
     }
 
+    if (
+        !envelope.clsSha256ByClass ||
+        typeof envelope.clsSha256ByClass !== 'object'
+    ) {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+            'Publication envelope requires clsSha256ByClass digests per published class.',
+            { field: 'publicationEnvelope' }
+        );
+    }
+
+    for (const metadataName of metadataNames) {
+        const digest = String(envelope.clsSha256ByClass[metadataName] || '').trim();
+
+        if (!digest) {
+            throw new ApexMergeError(
+                MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+                `Publication envelope is missing clsSha256ByClass for ${metadataName}.`,
+                { metadataName }
+            );
+        }
+    }
+
+    return {
+        backendOperationId,
+        salesforceIntentId,
+        operationType: 'PUBLISH',
+        operationAttempt: Number(envelope.operationAttempt || 1),
+        metadataNames,
+        state: 'CONFIRMED',
+        publishedCommitSha,
+        clsSha256ByClass: { ...envelope.clsSha256ByClass }
+    };
+}
+
+async function verifyApexPublicationOperationAgainstRemote(session, operation) {
     const isRevert = operation.operationType === 'REVERT';
     const publishPinSha = operation.publishedCommitSha || null;
 
@@ -281,8 +316,7 @@ async function performApexReadOnlyVerification(session, verification) {
             recoveryVerificationResult: {
                 performedAt: new Date().toISOString(),
                 freshRemoteVerification: false,
-                authoritativeTerminalResolution:
-                    operation.state === 'FAILED',
+                authoritativeTerminalResolution: operation.state === 'FAILED',
                 remoteObservationPerformed: false,
                 outcomeClassification: classifyApexOperation(operation),
                 reason: 'MISSING_PUBLISHED_COMMIT_SHA'
@@ -385,7 +419,134 @@ async function performApexReadOnlyVerification(session, verification) {
             outcomeClassification,
             observedRemoteHeadSha,
             operationConfirmed: verifiedAll,
-            bindablePublicationEvidence: false
+            bindablePublicationEvidence: false,
+            sessionlessObservation: true
+        }
+    };
+}
+
+async function performApexSessionlessPublicationVerification(body = {}) {
+    const envelope = body.publicationEnvelope || body.publicationEvidence;
+
+    if (!envelope || typeof envelope !== 'object') {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+            'publicationEnvelope is required for session-less verification.'
+        );
+    }
+
+    const operation = buildVerifiedPublicationOperationFromEnvelope(envelope);
+    const verification = {
+        target: 'PUBLISH',
+        salesforceIntentId: body.salesforceIntentId || envelope.salesforceIntentId,
+        backendOperationId: body.backendOperationId || envelope.backendOperationId,
+        operationAttempt: body.operationAttempt ?? envelope.operationAttempt
+    };
+
+    assertExactApexRecoveryIdentity(
+        { salesforceIntentIndex: {} },
+        operation,
+        verification
+    );
+
+    const session = {
+        repoUrl: body.repoUrl,
+        sourceBranch: body.sourceBranch,
+        destinationBranch: body.destinationBranch,
+        inputMergePins: body.inputMergePins || envelope.inputMergePins || null,
+        gitPins: body.gitPins || body.inputMergePins || null,
+        classes: (body.classes || envelope.publishedClasses || []).map((entry) => ({
+            metadataName: entry.metadataName,
+            filePath: entry.filePath
+        }))
+    };
+
+    if (
+        !session.repoUrl ||
+        !session.sourceBranch ||
+        !session.inputMergePins?.sourceHeadSha ||
+        !session.classes.length
+    ) {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+            'Session-less verification requires repoUrl, sourceBranch, inputMergePins, and class file paths.'
+        );
+    }
+
+    const unresolvedIntent = body.publicationIntent?.state === 'UNRESOLVED';
+    const verified = await verifyApexPublicationOperationAgainstRemote(session, operation);
+
+    if (
+        verified.recoveryVerificationResult?.outcomeClassification ===
+        APEX_RECOVERY_OUTCOME.CONFIRMED_PUBLICATION
+    ) {
+        return {
+            recoveryVerificationResult: {
+                ...verified.recoveryVerificationResult,
+                sessionlessObservation: true,
+                unresolvedIntentReconciled: unresolvedIntent === true
+            }
+        };
+    }
+
+    if (unresolvedIntent) {
+        return {
+            recoveryVerificationResult: {
+                performedAt: new Date().toISOString(),
+                freshRemoteVerification: false,
+                verificationScope: 'read_only_remote_observation',
+                authoritativeTerminalResolution: false,
+                remoteObservationPerformed:
+                    verified.recoveryVerificationResult?.remoteObservationPerformed ===
+                    true,
+                outcomeClassification: APEX_RECOVERY_OUTCOME.UNCERTAIN,
+                reason: 'UNRESOLVED_PUBLICATION_INTENT',
+                operationConfirmed: false,
+                bindablePublicationEvidence: false,
+                sessionlessObservation: true
+            }
+        };
+    }
+
+    return {
+        recoveryVerificationResult: {
+            ...verified.recoveryVerificationResult,
+            sessionlessObservation: true
+        }
+    };
+}
+
+async function performApexReadOnlyVerification(session, verification) {
+    const operation = findApexOperation(session, verification);
+
+    if (!operation) {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_OPERATION_NOT_FOUND,
+            'No stored Apex operation matches the recovery request.'
+        );
+    }
+
+    assertExactApexRecoveryIdentity(session, operation, verification);
+
+    if (operation.state === 'IN_PROGRESS') {
+        return {
+            recoveryVerificationResult: {
+                performedAt: new Date().toISOString(),
+                freshRemoteVerification: false,
+                authoritativeTerminalResolution: false,
+                remoteObservationPerformed: false,
+                outcomeClassification: APEX_RECOVERY_OUTCOME.IN_PROGRESS,
+                reason: 'ACTIVE_OPERATION_IN_PROGRESS'
+            }
+        };
+    }
+
+    const result = await verifyApexPublicationOperationAgainstRemote(session, operation);
+
+    return {
+        recoveryVerificationResult: {
+            ...result.recoveryVerificationResult,
+            sessionlessObservation: false
         }
     };
 }
@@ -398,5 +559,8 @@ module.exports = {
     appendApexOperation,
     findApexOperation,
     buildApexPublicationRecovery,
+    buildVerifiedPublicationOperationFromEnvelope,
+    verifyApexPublicationOperationAgainstRemote,
+    performApexSessionlessPublicationVerification,
     performApexReadOnlyVerification
 };

@@ -326,3 +326,41 @@ Same JSON shape as other merge routes: `{ success: false, code, error, details }
 ### Security assumptions
 
 Artifact GET requires a prior OAuth-verified destination-org grant plus manifest correlation. Correlation IDs alone are **not** sufficient after Phase 1.6a.1. Destination credential verification does not prove the HTTP caller is the Application Org — rely on network placement, Apex-only callouts, and Application Org workflow validation. Apex should authorize then fetch immediately; LWC must not receive artifact bodies or OAuth tokens.
+
+## Replacement session recovery — `POST /apex/sessions/recover` (Phase 4A)
+
+Authenticated replay of a durable Salesforce checkpoint into a **new** merge session. Does not call publish/revert. Process-local idempotency only.
+
+### Request (required)
+
+| Field | Notes |
+|-------|-------|
+| `comparisonId`, `deploymentPlanId`, `recoveryGeneration` | Recovery scope + Salesforce admission generation |
+| `refreshToken`, `instanceUrl`, `orgId` | Destination OAuth (same as POST read) |
+| `repoUrl`, `sourceBranch`, `destinationBranch` | Authoritative Git scope |
+| `inputMergePins` | Immutable episode pins from checkpoint |
+| `checkpoint.classes` | Selected Apex classes |
+| `checkpoint.classMaterial` | `clsSha256` (and optional `metaXmlSha256`) per class |
+| `checkpoint.workspacePhase` | `INITIALIZED`, `PREVIEWED`, `PARTIALLY_RESOLVED`, or `RESOLVED` (default `RESOLVED`) |
+| `checkpoint.resolutions` | Required for `PARTIALLY_RESOLVED` / `RESOLVED`; omitted for `INITIALIZED` / `PREVIEWED` |
+| `lastKnownMergeSessionId` | If still live in backend store → `RECOVERY_SESSION_ALREADY_ACTIVE` |
+
+Optional post-publication fields:
+
+| Field | Notes |
+|-------|-------|
+| `checkpoint.publicationPhase` | `PRE_PUBLICATION` or `POST_PUBLICATION` |
+| `publicationEnvelope` | Operation identity + `publishedCommitSha` + `clsSha256ByClass` for verified `session.publish` binding |
+| `publicationIntent.state === UNRESOLVED` | Blocks post-publication recovery (empty operation history is not permission to publish) |
+
+### Response `200`
+
+`success`, `recoveryKind: APEX_REPLACEMENT_SESSION`, `mergeSessionId`, `replacedMergeSessionId`, `status`, `inputMergePins`, `gitPins`, `publicationBinding`, `publicationContinuation`, `pinLineage`, optional `recoveryVerificationResult`, `salesforceAdmission`, `processLocalLimitations`, `idempotentReplay`.
+
+### Session-less publication verify — `POST /apex/publication-evidence/verify`
+
+Read-only Git verification when the original session is gone. Body requires OAuth, repo scope, `inputMergePins`, class file paths, and `publicationEnvelope`. See `PUBLICATION_RECOVERY_CONTRACT.md` for outcome semantics.
+
+### Recovery error codes (additive)
+
+`RECOVERY_IN_PROGRESS`, `RECOVERY_SESSION_ALREADY_ACTIVE`, `RECOVERY_CHECKPOINT_INVALID`, `RECOVERY_CHECKPOINT_MISMATCH`, `RECOVERY_MATERIAL_MISMATCH`, `RECOVERY_PUBLICATION_UNCERTAIN`, `RECOVERY_PIN_LINEAGE_MISMATCH`, `RECOVERY_FAILED`.

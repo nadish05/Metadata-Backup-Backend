@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
-const { mergeBaseSha } = require('./apexMergeGit.service');
+const { mergeBaseSha, mergeBaseShaForCommitRefs } = require('./apexMergeGit.service');
 const {
     mergeSingleFile,
     applyResolvedArtifacts
@@ -403,17 +403,24 @@ async function previewApexClassMethod({
     sourceBranch,
     destinationBranch,
     metadataName,
-    filePath
+    filePath,
+    mergeEpisodePins = null
 } = {}) {
     const clsPath = filePath;
     const metaPath = companionMetaPath(clsPath);
-    const sourceRef = `origin/${String(sourceBranch).replace(/^origin\//, '')}`;
-    const destinationRef = `origin/${String(destinationBranch).replace(/^origin\//, '')}`;
-    const mergeBase = await mergeBaseSha(
-        repoPath,
-        sourceBranch,
-        destinationBranch
-    );
+    const sourceRef = mergeEpisodePins?.sourceHeadSha
+        ? String(mergeEpisodePins.sourceHeadSha).trim()
+        : `origin/${String(sourceBranch).replace(/^origin\//, '')}`;
+    const destinationRef = mergeEpisodePins?.destinationHeadSha
+        ? String(mergeEpisodePins.destinationHeadSha).trim()
+        : `origin/${String(destinationBranch).replace(/^origin\//, '')}`;
+    const mergeBase = mergeEpisodePins?.sourceHeadSha
+        ? await mergeBaseShaForCommitRefs(
+              repoPath,
+              mergeEpisodePins.sourceHeadSha,
+              mergeEpisodePins.destinationHeadSha
+          )
+        : await mergeBaseSha(repoPath, sourceBranch, destinationBranch);
 
     const clsMerge = await mergeSingleFile({
         repoPath,

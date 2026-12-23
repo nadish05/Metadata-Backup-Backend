@@ -2,6 +2,7 @@
 
 const { ApexMergeError } = require('../services/apexMerge/apexMerge.errors');
 const mergeSessionService = require('../services/apexMerge/mergeSession.service');
+const apexMergeSessionRecovery = require('../services/apexMerge/apexMergeSessionRecovery.service');
 
 function mapMergeError(error) {
     if (error instanceof ApexMergeError) {
@@ -50,6 +51,14 @@ function mapMergeError(error) {
             RECOVERY_IDENTITY_MISMATCH: 409,
             RECOVERY_OPERATION_NOT_FOUND: 404,
             RECOVERY_VERIFICATION_NOT_ELIGIBLE: 409,
+            RECOVERY_IN_PROGRESS: 409,
+            RECOVERY_SESSION_ALREADY_ACTIVE: 409,
+            RECOVERY_CHECKPOINT_INVALID: 400,
+            RECOVERY_CHECKPOINT_MISMATCH: 409,
+            RECOVERY_MATERIAL_MISMATCH: 409,
+            RECOVERY_PUBLICATION_UNCERTAIN: 409,
+            RECOVERY_PIN_LINEAGE_MISMATCH: 409,
+            RECOVERY_FAILED: 500,
             SALESFORCE_INTENT_CONFLICT: 409,
             INVALID_SALESFORCE_INTENT_ID: 400,
             INSPECTION_NOT_AVAILABLE: 409,
@@ -182,6 +191,30 @@ exports.authorizeArtifactHandoff = async (req, res) => {
             req.body || {}
         );
         return res.json(result);
+    } catch (error) {
+        const mapped = mapMergeError(error);
+        return res.status(mapped.httpStatus).json(mapped.body);
+    }
+};
+
+exports.recoverApexMergeSession = async (req, res) => {
+    try {
+        const result = await apexMergeSessionRecovery.recoverApexMergeSession(
+            req.body || {}
+        );
+        return res.status(200).json(result);
+    } catch (error) {
+        const mapped = mapMergeError(error);
+        return res.status(mapped.httpStatus).json(mapped.body);
+    }
+};
+
+exports.verifyApexPublicationEvidence = async (req, res) => {
+    try {
+        const result = await apexMergeSessionRecovery.verifyApexPublicationEvidence(
+            req.body || {}
+        );
+        return res.status(200).json(result);
     } catch (error) {
         const mapped = mapMergeError(error);
         return res.status(mapped.httpStatus).json(mapped.body);

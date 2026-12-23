@@ -112,8 +112,42 @@ Safe terminal no-mutation proof for an **identified operation**:
 - Direct backend unbound admission is outside Salesforce plan reservation enforcement.
 - Partial LWC binding, historical non-fresh publication evidence, reverted publications, and uncertain outcomes remain rejected by the existing binding gate.
 
-## Session loss
+## Session loss and replacement sessions (Phase 4A — Apex)
 
-On missing/expired session: HTTP `404` / session-not-found — **no** fabricated operation outcome, **no** implied no-mutation, **no** replacement session, **no** mutation replay authorization.
+On missing/expired session, **authorized POST read** still returns HTTP `404` / session-not-found. That response:
 
-Option C (Git history recovery) and Option D (durable backend operation storage) remain deferred.
+- Does **not** fabricate operation outcomes.
+- Does **not** imply non-publication.
+- Does **not** authorize publish/revert replay by itself.
+
+### Session-less publication verification (Apex)
+
+`POST /api/merge/apex/publication-evidence/verify` performs **read-only** Git observation using a Salesforce-supplied **publication envelope** (`salesforceIntentId`, `backendOperationId`, `publishedCommitSha`, `clsSha256ByClass`, `metadataNames`, admitted `inputMergePins`) plus OAuth ownership proof. A missing merge session must **never** be treated as proof of non-publication.
+
+| Outcome | Meaning |
+|---------|---------|
+| `CONFIRMED_PUBLICATION` | Remote observation matches operation identity and per-class digests at `publishedCommitSha` |
+| `UNCERTAIN` | Identity or material mismatch, missing envelope fields, or `publicationIntent.state === UNRESOLVED` |
+| `IN_PROGRESS` | N/A for session-less verify (session-bound only) |
+
+Matching SHA or file content **alone** is insufficient without operation identity and envelope digests.
+
+### Replacement session recovery (Apex)
+
+`POST /api/merge/apex/sessions/recover` rebuilds a **new** `merge_<uuid>` session by replaying existing **create → preview → resolve** services. It:
+
+- Requires OAuth + `comparisonId` + `deploymentPlanId` + `recoveryGeneration` + immutable `inputMergePins` + checkpoint material digests.
+- Refuses recovery when `lastKnownMergeSessionId` is still present in the process-local store (`RECOVERY_SESSION_ALREADY_ACTIVE`).
+- Never calls publish/revert during automatic recovery.
+- Verifies reconstructed artifact digests against checkpoint `classMaterial`.
+- Binds `session.publish` **only** after session-less verification succeeds.
+- Adds a single **recovered attestation** row to `publishOperations[]` (`recoveredAttestation: true`) so authorized read + `recoveryVerification` can resolve operation identity without claiming an in-process publish occurred.
+- `publicationIntent.state === UNRESOLVED` does not block reconciliation when `publicationEnvelope` + remote observation conclusively confirm publication.
+- Blocks post-publication recovery when publication intent remains `UNRESOLVED`.
+- Uses a process-local recovery scope key `APEX|comparison|plan|generation` for idempotency (single Node process only).
+
+Historical Salesforce checkpoint hints are **not** authoritative. Verified operational evidence is OAuth scope, Git pin lineage rules, replayed merge services, digest checks, and read-only publication verification.
+
+**Salesforce admission:** a backend recovery result alone does not supersede Salesforce generation/CAS participation identity. Origin must admit the replacement session explicitly.
+
+Option C (Git history recovery) and Option D (durable backend operation storage) remain deferred for LWC and cross-instance guarantees.

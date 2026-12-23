@@ -7,6 +7,11 @@ const router = express.Router();
 const mergeController = require('../controllers/merge.controller');
 const lwcMergeController = require('../controllers/lwcMerge.controller');
 
+router.post('/apex/sessions/recover', mergeController.recoverApexMergeSession);
+router.post(
+    '/apex/publication-evidence/verify',
+    mergeController.verifyApexPublicationEvidence
+);
 router.post('/apex/sessions', mergeController.createMergeSession);
 router.get('/apex/sessions/:id', mergeController.getMergeSession);
 router.post('/apex/sessions/:sessionId/read', mergeController.readMergeSession);

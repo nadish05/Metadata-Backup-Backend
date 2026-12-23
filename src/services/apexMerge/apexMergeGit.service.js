@@ -121,6 +121,44 @@ async function revParseOriginHead(repoPath, branch) {
     return result.stdout.trim();
 }
 
+async function mergeBaseShaForCommitRefs(repoPath, leftSha, rightSha) {
+    const left = String(leftSha || '').trim();
+    const right = String(rightSha || '').trim();
+
+    if (!left || !right) {
+        throw new ApexMergeError(
+            MERGE_ERROR.INVALID_REQUEST,
+            'Both commit SHAs are required to compute merge-base.'
+        );
+    }
+
+    try {
+        const result = await execAsync(
+            `cd ${shellQuote(repoPath)} && git merge-base ${shellQuote(left)} ${shellQuote(right)}`
+        );
+        const sha = result.stdout.trim();
+
+        if (!sha) {
+            throw new ApexMergeError(
+                MERGE_ERROR.NO_COMMON_ANCESTOR,
+                'No common ancestor between pinned merge inputs.'
+            );
+        }
+
+        return sha;
+    } catch (error) {
+        if (error instanceof ApexMergeError) {
+            throw error;
+        }
+
+        throw new ApexMergeError(
+            MERGE_ERROR.NO_COMMON_ANCESTOR,
+            'No common ancestor between pinned merge inputs.',
+            { cause: error.stderr || error.message }
+        );
+    }
+}
+
 async function mergeBaseSha(repoPath, sourceBranch, destinationBranch) {
     const sourceRef = String(sourceBranch || '').replace(/^origin\//, '');
     const destRef = String(destinationBranch || '').replace(/^origin\//, '');
@@ -248,6 +286,7 @@ module.exports = {
     isApexMergeDirectRepositoryAccessForTests,
     revParseOriginHead,
     mergeBaseSha,
+    mergeBaseShaForCommitRefs,
     showBlobAtRef,
     threeWayMergeText,
     hasConflictMarkers,
