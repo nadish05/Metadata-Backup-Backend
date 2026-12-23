@@ -1,4 +1,4 @@
-﻿# Phase 7.5.1 — Full backend regression (38 suites, 537 registered tests: Phase 6.4.10 inventory + Phase 7.3 binding)
+﻿# Phase 7.5.1 — Full backend regression (39 suites, 539 registered tests: Phase 6.4.10 inventory + Phase 7.3 binding + Phase 3.5 create input pins)
 # Expected counts match runTest/await runTest registrations per file (reconciled Phase 7.5.1.1).
 # Usage: cd backend; powershell -ExecutionPolicy Bypass -File scripts/phase751-regression.ps1
 # Writes: phase751-regression-report.txt in backend root
@@ -13,6 +13,7 @@ $suiteDefs = @(
     @{ Group = 'A'; Path = 'src/services/apexMerge/apexMerge.phase1.test.js'; Expected = 44 }
     @{ Group = 'A'; Path = 'src/services/apexMerge/apexMergePublish.test.js'; Expected = 17 }
     @{ Group = 'A'; Path = 'src/services/apexMerge/apexMergeRevertPublish.test.js'; Expected = 15 }
+    @{ Group = 'A'; Path = 'src/services/apexMerge/apexMergeCreateInputPins.test.js'; Expected = 2 }
     @{ Group = 'A'; Path = 'src/services/deploymentSnapshot/destinationMemberArtifact.service.test.js'; Expected = 3 }
     @{ Group = 'A'; Path = 'src/services/deploymentSnapshot/expectedAfterArtifact.service.test.js'; Expected = 11 }
     @{ Group = 'A'; Path = 'src/services/deploymentSnapshot/restoreWorkspace.service.test.js'; Expected = 5 }

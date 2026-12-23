@@ -527,6 +527,10 @@ async function createMergeSession(body = {}) {
         mergeSessionId: session.mergeSessionId,
         status: session.status,
         gitPins: session.gitPins,
+        inputMergePins: {
+            sourceHeadSha: session.inputMergePins.sourceHeadSha,
+            destinationHeadSha: session.inputMergePins.destinationHeadSha
+        },
         comparisonId: session.comparisonId,
         deploymentPlanId: session.deploymentPlanId,
         classes: session.classes.map((unit) => ({

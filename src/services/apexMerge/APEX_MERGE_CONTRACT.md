@@ -39,7 +39,12 @@ Duplicate `metadataName` with conflicting paths → `DUPLICATE_CLASS_IDENTITY`.
 
 ### Response `201`
 
-`success`, `mergeSessionId`, `status` (`OPEN`), `gitPins`, `comparisonId`, `deploymentPlanId`, `classes[]` with `{ metadataName, filePath }`.
+`success`, `mergeSessionId`, `status` (`OPEN`), `gitPins`, `inputMergePins`, `comparisonId`, `deploymentPlanId`, `classes[]` with `{ metadataName, filePath }`.
+
+| Field | Description |
+|-------|-------------|
+| `gitPins` | Branch HEAD SHAs observed and recorded when the session was created (`sourceHeadSha`, `destinationHeadSha`, `recordedAt`). Used for preview stale-pin checks against subsequent Git observation. This is the frozen create-time snapshot on the session, not a live remote refetch on each response. |
+| `inputMergePins` | Original immutable source and destination Git inputs for this merge episode (`sourceHeadSha`, `destinationHeadSha` only). Set once at session creation from the same authoritative heads as initial `gitPins` SHAs; not updated when branches move later in the episode. Publish and revert use this identity. A new merge session (new episode) captures its own `inputMergePins`. |
 
 ## Preview — `POST /apex/sessions/:id/preview`
 
