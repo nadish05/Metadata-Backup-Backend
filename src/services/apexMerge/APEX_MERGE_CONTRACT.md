@@ -339,10 +339,29 @@ Authenticated replay of a durable Salesforce checkpoint into a **new** merge ses
 | `refreshToken`, `instanceUrl`, `orgId` | Destination OAuth (same as POST read) |
 | `repoUrl`, `sourceBranch`, `destinationBranch` | Authoritative Git scope |
 | `inputMergePins` | Immutable episode pins from checkpoint |
-| `checkpoint.classes` | Selected Apex classes |
-| `checkpoint.classMaterial` | `clsSha256` (and optional `metaXmlSha256`) per class |
+| `checkpoint.classes` | Selected Apex classes (`metadataName`, `filePath`, optional `mergeMode` `FULL` or `METHOD`) |
+| `checkpoint.classMaterial` | Optional per-class `clsSha256` / `metaXmlSha256` digests verified **after replay** (see below) |
 | `checkpoint.workspacePhase` | `INITIALIZED`, `PREVIEWED`, `PARTIALLY_RESOLVED`, or `RESOLVED` (default `RESOLVED`) |
-| `checkpoint.resolutions` | Required for `PARTIALLY_RESOLVED` / `RESOLVED`; omitted for `INITIALIZED` / `PREVIEWED` |
+| `checkpoint.resolutions` | Required for `PARTIALLY_RESOLVED` / `RESOLVED`; must include at least one valid saved choice (`resolutionStrategy` and/or non-empty METHOD resolution arrays); omitted for `INITIALIZED` / `PREVIEWED` |
+
+### Checkpoint material verification (post-replay)
+
+The backend **does not trust** `workspacePhase` alone. After replaying create → preview → resolve with pinned `inputMergePins`, it classifies each selected class from authoritative unit state:
+
+- **Completed FULL or METHOD** (`compositionReady` and composed `artifacts.cls.content` for METHOD; resolved FULL with cls content): checkpoint **must** include matching `classMaterial` digests. Missing or incorrect digests → `RECOVERY_CHECKPOINT_INVALID` / `RECOVERY_MATERIAL_MISMATCH`. Digests are computed from actual composed content; **null cls is never hashed as empty string**.
+- **Incomplete METHOD** (saved `methodResolutions` but `compositionReady === false`, composed cls `null` as in normal resolve): `classMaterial` for that class is **not required** and **must not** be supplied (supplied digests → `RECOVERY_MATERIAL_MISMATCH`). `compositionReady === true` without composed cls after replay is rejected (`RECOVERY_CHECKPOINT_MISMATCH`), not treated as incomplete.
+- **Unresolved FULL preview** (`conflictState === 'UNRESOLVED'`, `artifacts.cls.conflict === true`): conflict-marked preview cls may be present; digest verification is **not** required until the class is fully resolved without conflict markers.
+- **Preview-only / unresolved classes** in a mixed workspace: no fabricated composed material; preview state is preserved without digest requirements unless the class materially completes after replay.
+
+**Phase consistency**
+
+| Declared phase | Requirement after replay |
+|----------------|---------------------------|
+| `PARTIALLY_RESOLVED` | At least one genuinely incomplete selected class; completed classes still require digests |
+| `RESOLVED` | Every selected class materially complete; full `classMaterial` coverage |
+| `POST_PUBLICATION` | Same completeness as `RESOLVED` plus envelope + lineage rules; partial workspaces cannot bind publication |
+
+Declaring `PARTIALLY_RESOLVED` when every class is materially complete fails closed (`RECOVERY_CHECKPOINT_INVALID`) to block phase-downgrade digest bypass.
 | `lastKnownMergeSessionId` | If still live in backend store → `RECOVERY_SESSION_ALREADY_ACTIVE` |
 
 Optional post-publication fields:

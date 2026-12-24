@@ -14,6 +14,7 @@ const {
 const {
     normalizeApexClassSelections
 } = require('./apexMergePaths.util');
+const { METHOD_MERGE_MODE } = require('./apexMergeMethodSession.service');
 const {
     withFetchedRepository,
     collectBranchHeads,
@@ -65,6 +66,99 @@ const CHECKPOINT_WORKSPACE_PHASE = Object.freeze({
 
 function normalizeRecoveryGeneration(body = {}) {
     return String(body.recoveryGeneration || body.checkpoint?.recoveryGeneration || '').trim();
+}
+
+function resolutionLooksLikeMethodMerge(resolution) {
+    if (resolution == null || typeof resolution !== 'object') {
+        return false;
+    }
+
+    return Boolean(
+        (Array.isArray(resolution.methodResolutions) &&
+            resolution.methodResolutions.length) ||
+            (Array.isArray(resolution.declarationResolutions) &&
+                resolution.declarationResolutions.length) ||
+            (Array.isArray(resolution.nestedClassResolutions) &&
+                resolution.nestedClassResolutions.length)
+    );
+}
+
+function normalizeRecoveryMergeModeValue(mode, metadataName) {
+    if (mode == null || String(mode).trim() === '') {
+        return null;
+    }
+
+    const normalized = String(mode).trim().toUpperCase();
+
+    if (normalized === METHOD_MERGE_MODE || normalized === 'METHOD') {
+        return METHOD_MERGE_MODE;
+    }
+
+    if (normalized === 'FULL') {
+        return 'FULL';
+    }
+
+    throw new ApexMergeError(
+        MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+        `Invalid mergeMode for ${metadataName}.`,
+        { metadataName, mergeMode: mode }
+    );
+}
+
+function resolveRecoveryClassMergeMode(rawClass = {}, resolution = null) {
+    const metadataName = String(rawClass.metadataName || '').trim();
+    const explicit = normalizeRecoveryMergeModeValue(rawClass.mergeMode, metadataName);
+    const methodShaped = resolutionLooksLikeMethodMerge(resolution);
+
+    if (methodShaped && explicit === 'FULL') {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+            `Class ${metadataName} has METHOD-shaped resolutions but mergeMode FULL.`,
+            { metadataName, mergeMode: explicit }
+        );
+    }
+
+    if (explicit === METHOD_MERGE_MODE || methodShaped) {
+        return METHOD_MERGE_MODE;
+    }
+
+    return explicit || 'FULL';
+}
+
+function normalizeApexClassSelectionsForRecovery(rawClasses = [], resolutions = []) {
+    const normalized = normalizeApexClassSelections(rawClasses);
+    const rawByName = new Map();
+
+    for (const entry of rawClasses || []) {
+        const filePath = entry?.filePath || entry?.classFilePath || null;
+        const metadataName =
+            entry?.metadataName ||
+            entry?.name ||
+            (filePath
+                ? String(filePath)
+                      .match(/\/([^/]+)\.cls$/i)
+                      ?.[1]
+                : null);
+
+        if (metadataName) {
+            rawByName.set(String(metadataName).trim(), entry);
+        }
+    }
+
+    const resolutionByName = new Map(
+        (Array.isArray(resolutions) ? resolutions : []).map((entry) => [
+            String(entry.metadataName || '').trim(),
+            entry
+        ])
+    );
+
+    return normalized.map((item) => ({
+        ...item,
+        mergeMode: resolveRecoveryClassMergeMode(
+            rawByName.get(item.metadataName) || { metadataName: item.metadataName },
+            resolutionByName.get(item.metadataName) || null
+        )
+    }));
 }
 
 function normalizeWorkspacePhase(checkpoint = {}, body = {}) {
@@ -260,52 +354,340 @@ function collectCheckpointMaterialMap(checkpoint = {}) {
     return map;
 }
 
-function assertReconstructedMaterialMatches(session, materialMap) {
-    for (const [metadataName, expected] of materialMap.entries()) {
-        const unit = (session.classes || []).find(
-            (entry) => entry.metadataName === metadataName
+function hasComposedClsContent(unit) {
+    const content = unit?.artifacts?.cls?.content;
+
+    return content != null && String(content).length > 0;
+}
+
+function assessRecoveredClassMaterialState(unit = {}) {
+    const metadataName = String(unit.metadataName || '').trim();
+    const isMethod = unit.mergeMode === METHOD_MERGE_MODE;
+    const hasComposedCls = hasComposedClsContent(unit);
+
+    if (isMethod) {
+        const compositionReady = unit.methodMerge?.compositionReady === true;
+        const materialVerificationRequired = compositionReady && hasComposedCls;
+        const hasUnresolvedConflicts =
+            !compositionReady ||
+            (unit.methodMerge?.conflictCount ?? 0) > 0 ||
+            unit.conflictState === 'UNRESOLVED';
+
+        return {
+            metadataName,
+            mergeMode: METHOD_MERGE_MODE,
+            materialVerificationRequired,
+            compositionReady,
+            hasComposedCls,
+            hasUnresolvedConflicts
+        };
+    }
+
+    const materialVerificationRequired =
+        hasComposedCls &&
+        unit.conflictState !== 'UNRESOLVED' &&
+        unit.artifacts?.cls?.conflict !== true;
+
+    return {
+        metadataName,
+        mergeMode: 'FULL',
+        materialVerificationRequired,
+        compositionReady: materialVerificationRequired,
+        hasComposedCls,
+        hasUnresolvedConflicts:
+            unit.conflictState === 'UNRESOLVED' || !hasComposedCls
+    };
+}
+
+function verifyRecoveredUnitMaterialDigest(unit, expected = {}) {
+    const metadataName = String(unit?.metadataName || '').trim();
+
+    if (!unit) {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_CHECKPOINT_MISMATCH,
+            `Checkpoint class ${metadataName} is not present after replay.`,
+            { metadataName }
         );
+    }
 
-        if (!unit) {
-            throw new ApexMergeError(
-                MERGE_ERROR.RECOVERY_CHECKPOINT_MISMATCH,
-                `Checkpoint class ${metadataName} is not present after replay.`
-            );
-        }
+    if (!expected.clsSha256) {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+            `Checkpoint missing clsSha256 for ${metadataName}.`,
+            { metadataName }
+        );
+    }
 
-        if (!expected.clsSha256) {
-            throw new ApexMergeError(
-                MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
-                `Checkpoint missing clsSha256 for ${metadataName}.`
-            );
-        }
+    if (!hasComposedClsContent(unit)) {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_MATERIAL_MISMATCH,
+            `Cannot verify clsSha256 for ${metadataName}: no composed cls content after replay.`,
+            { metadataName }
+        );
+    }
 
-        const actualCls = sha256Utf8(unit.artifacts?.cls?.content ?? '');
+    const actualCls = sha256Utf8(unit.artifacts.cls.content);
 
-        if (actualCls !== expected.clsSha256) {
+    if (actualCls !== expected.clsSha256) {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_MATERIAL_MISMATCH,
+            `Reconstructed cls content for ${metadataName} does not match checkpoint.`,
+            {
+                metadataName,
+                expectedClsSha256: expected.clsSha256,
+                actualClsSha256: actualCls
+            }
+        );
+    }
+
+    if (expected.metaXmlSha256) {
+        const metaContent = unit.artifacts?.metaXml?.content;
+
+        if (metaContent == null) {
             throw new ApexMergeError(
                 MERGE_ERROR.RECOVERY_MATERIAL_MISMATCH,
-                `Reconstructed cls content for ${metadataName} does not match checkpoint.`,
-                { metadataName, expectedClsSha256: expected.clsSha256, actualClsSha256: actualCls }
+                `Cannot verify metaXmlSha256 for ${metadataName}: no metaXml content after replay.`,
+                { metadataName }
             );
         }
 
-        if (expected.metaXmlSha256) {
-            const actualMeta = sha256Utf8(unit.artifacts?.metaXml?.content ?? '');
+        const actualMeta = sha256Utf8(metaContent);
 
-            if (actualMeta !== expected.metaXmlSha256) {
+        if (actualMeta !== expected.metaXmlSha256) {
+            throw new ApexMergeError(
+                MERGE_ERROR.RECOVERY_MATERIAL_MISMATCH,
+                `Reconstructed metaXml for ${metadataName} does not match checkpoint.`,
+                {
+                    metadataName,
+                    expectedMetaXmlSha256: expected.metaXmlSha256,
+                    actualMetaXmlSha256: actualMeta
+                }
+            );
+        }
+    }
+}
+
+function assertReconstructedClassReadinessConsistency(session) {
+    for (const unit of session.classes || []) {
+        if (unit.mergeMode === METHOD_MERGE_MODE) {
+            if (
+                unit.methodMerge?.compositionReady === true &&
+                !hasComposedClsContent(unit)
+            ) {
                 throw new ApexMergeError(
-                    MERGE_ERROR.RECOVERY_MATERIAL_MISMATCH,
-                    `Reconstructed metaXml for ${metadataName} does not match checkpoint.`,
-                    {
-                        metadataName,
-                        expectedMetaXmlSha256: expected.metaXmlSha256,
-                        actualMetaXmlSha256: actualMeta
-                    }
+                    MERGE_ERROR.RECOVERY_CHECKPOINT_MISMATCH,
+                    `METHOD class ${unit.metadataName} reports compositionReady after replay without composed cls content.`,
+                    { metadataName: unit.metadataName }
                 );
             }
         }
     }
+}
+
+function resolutionEntryCarriesProgress(entry = {}) {
+    if (String(entry.resolutionStrategy || '').trim()) {
+        return true;
+    }
+
+    const methodResolutions = Array.isArray(entry.methodResolutions)
+        ? entry.methodResolutions
+        : [];
+    const declarationResolutions = Array.isArray(entry.declarationResolutions)
+        ? entry.declarationResolutions
+        : [];
+    const nestedClassResolutions = Array.isArray(entry.nestedClassResolutions)
+        ? entry.nestedClassResolutions
+        : [];
+
+    return (
+        methodResolutions.length > 0 ||
+        declarationResolutions.length > 0 ||
+        nestedClassResolutions.length > 0
+    );
+}
+
+function assertCheckpointCarriesResolutionProgress(resolutions, workspacePhase) {
+    if (
+        ![
+            CHECKPOINT_WORKSPACE_PHASE.PARTIALLY_RESOLVED,
+            CHECKPOINT_WORKSPACE_PHASE.RESOLVED
+        ].includes(workspacePhase)
+    ) {
+        return;
+    }
+
+    if (
+        !Array.isArray(resolutions) ||
+        !resolutions.some((entry) => resolutionEntryCarriesProgress(entry))
+    ) {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+            'checkpoint.resolutions must include at least one valid saved resolution choice.',
+            { workspacePhase }
+        );
+    }
+}
+
+function assertRecoveredMaterialVerification(
+    session,
+    materialMap,
+    workspacePhase,
+    classSelection,
+    { isPostPublication = false } = {}
+) {
+    assertReconstructedClassReadinessConsistency(session);
+
+    const selectedNames = new Set(
+        classSelection.map((entry) => String(entry.metadataName || '').trim())
+    );
+
+    for (const metadataName of materialMap.keys()) {
+        if (!selectedNames.has(metadataName)) {
+            throw new ApexMergeError(
+                MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+                `Checkpoint classMaterial references unknown class ${metadataName}.`,
+                { metadataName }
+            );
+        }
+    }
+
+    const states = (session.classes || []).map((unit) =>
+        assessRecoveredClassMaterialState(unit)
+    );
+
+    const verificationRequired = states.filter(
+        (state) => state.materialVerificationRequired
+    );
+    const incompleteStates = states.filter(
+        (state) => !state.materialVerificationRequired
+    );
+
+    const findUnit = (metadataName) =>
+        (session.classes || []).find(
+            (entry) => entry.metadataName === metadataName
+        );
+
+    if (isPostPublication) {
+        if (incompleteStates.length > 0) {
+            throw new ApexMergeError(
+                MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+                'POST_PUBLICATION recovery requires every selected class to be materially complete after replay.',
+                {
+                    incompleteClasses: incompleteStates.map((s) => s.metadataName)
+                }
+            );
+        }
+
+        for (const state of states) {
+            if (!materialMap.has(state.metadataName)) {
+                throw new ApexMergeError(
+                    MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+                    `POST_PUBLICATION recovery requires classMaterial for ${state.metadataName}.`,
+                    { metadataName: state.metadataName }
+                );
+            }
+
+            verifyRecoveredUnitMaterialDigest(
+                findUnit(state.metadataName),
+                materialMap.get(state.metadataName)
+            );
+        }
+
+        return;
+    }
+
+    if (workspacePhase === CHECKPOINT_WORKSPACE_PHASE.RESOLVED) {
+        if (incompleteStates.length > 0) {
+            throw new ApexMergeError(
+                MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+                'RESOLVED recovery requires every selected class to be materially complete after replay.',
+                {
+                    incompleteClasses: incompleteStates.map((s) => s.metadataName)
+                }
+            );
+        }
+
+        for (const state of verificationRequired) {
+            if (!materialMap.has(state.metadataName)) {
+                throw new ApexMergeError(
+                    MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+                    `RESOLVED recovery requires classMaterial for ${state.metadataName}.`,
+                    { metadataName: state.metadataName }
+                );
+            }
+
+            verifyRecoveredUnitMaterialDigest(
+                findUnit(state.metadataName),
+                materialMap.get(state.metadataName)
+            );
+        }
+
+        return;
+    }
+
+    if (workspacePhase === CHECKPOINT_WORKSPACE_PHASE.PARTIALLY_RESOLVED) {
+        if (verificationRequired.length === states.length && states.length > 0) {
+            throw new ApexMergeError(
+                MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+                'PARTIALLY_RESOLVED recovery requires at least one incomplete class after replay.',
+                { workspacePhase }
+            );
+        }
+
+        for (const state of verificationRequired) {
+            if (!materialMap.has(state.metadataName)) {
+                throw new ApexMergeError(
+                    MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+                    `Partial recovery requires classMaterial for materially complete class ${state.metadataName}.`,
+                    { metadataName: state.metadataName }
+                );
+            }
+
+            verifyRecoveredUnitMaterialDigest(
+                findUnit(state.metadataName),
+                materialMap.get(state.metadataName)
+            );
+        }
+
+        for (const [metadataName] of materialMap.entries()) {
+            const state = states.find((entry) => entry.metadataName === metadataName);
+
+            if (!state?.materialVerificationRequired) {
+                throw new ApexMergeError(
+                    MERGE_ERROR.RECOVERY_MATERIAL_MISMATCH,
+                    `Checkpoint classMaterial cannot be verified for incomplete class ${metadataName}.`,
+                    { metadataName }
+                );
+            }
+        }
+
+        return;
+    }
+
+    for (const [metadataName, expected] of materialMap.entries()) {
+        const state = states.find((entry) => entry.metadataName === metadataName);
+
+        if (!state?.materialVerificationRequired) {
+            throw new ApexMergeError(
+                MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+                `classMaterial is not verifiable for ${metadataName} in workspace phase ${workspacePhase}.`,
+                { metadataName, workspacePhase }
+            );
+        }
+
+        verifyRecoveredUnitMaterialDigest(findUnit(metadataName), expected);
+    }
+}
+
+function assertReconstructedMaterialMatches(session, materialMap) {
+    assertRecoveredMaterialVerification(
+        session,
+        materialMap,
+        CHECKPOINT_WORKSPACE_PHASE.RESOLVED,
+        (session.classes || []).map((unit) => ({
+            metadataName: unit.metadataName
+        }))
+    );
 }
 
 async function resolveRecoveryGitObservationCoordinationKey(session) {
@@ -538,6 +920,9 @@ async function recoverApexMergeSession(body = {}) {
     });
 
     const checkpoint = body.checkpoint || {};
+    const resolutionsForMode = Array.isArray(checkpoint.resolutions)
+        ? checkpoint.resolutions
+        : body.resolutions;
     const repoUrl = String(body.repoUrl || checkpoint.repoUrl || '').trim();
     const sourceBranch = String(body.sourceBranch || checkpoint.sourceBranch || '').trim();
     const destinationBranch = String(
@@ -555,8 +940,16 @@ async function recoverApexMergeSession(body = {}) {
         body.inputMergePins || checkpoint.inputMergePins
     );
     const workspacePhase = normalizeWorkspacePhase(checkpoint, body);
+    const classSelectionForFingerprint = normalizeApexClassSelectionsForRecovery(
+        checkpoint.classes || body.classes || checkpoint.eligibleClasses,
+        resolutionsForMode
+    );
     const checkpointFingerprint = buildCheckpointFingerprint({
-        checkpoint,
+        checkpoint: {
+            ...checkpoint,
+            classes: classSelectionForFingerprint,
+            resolutions: resolutionsForMode || checkpoint.resolutions || []
+        },
         inputMergePins,
         repoUrl,
         sourceBranch,
@@ -602,11 +995,16 @@ async function recoverApexMergeSession(body = {}) {
 
     assertLiveSessionProtection(lastKnownMergeSessionId);
 
-    const classSelection = normalizeApexClassSelections(
+    const resolutions = Array.isArray(checkpoint.resolutions)
+        ? checkpoint.resolutions
+        : body.resolutions;
+
+    const classSelection = normalizeApexClassSelectionsForRecovery(
         coalesceClassSelectionInput({
             classes: checkpoint.classes || body.classes,
             eligibleClasses: checkpoint.eligibleClasses || body.eligibleClasses
-        })
+        }),
+        resolutions
     );
 
     if (!classSelection.length) {
@@ -615,10 +1013,6 @@ async function recoverApexMergeSession(body = {}) {
             'At least one Apex class selection is required in the checkpoint.'
         );
     }
-
-    const resolutions = Array.isArray(checkpoint.resolutions)
-        ? checkpoint.resolutions
-        : body.resolutions;
 
     const requiresResolutions = [
         CHECKPOINT_WORKSPACE_PHASE.PARTIALLY_RESOLVED,
@@ -632,26 +1026,19 @@ async function recoverApexMergeSession(body = {}) {
         );
     }
 
-    const materialMap = collectCheckpointMaterialMap(checkpoint);
-    const requiresMaterialDigest =
-        materialMap.size > 0 ||
-        [
-            CHECKPOINT_WORKSPACE_PHASE.PARTIALLY_RESOLVED,
-            CHECKPOINT_WORKSPACE_PHASE.RESOLVED
-        ].includes(workspacePhase);
-
-    if (
-        [
-            CHECKPOINT_WORKSPACE_PHASE.PARTIALLY_RESOLVED,
-            CHECKPOINT_WORKSPACE_PHASE.RESOLVED
-        ].includes(workspacePhase) &&
-        !materialMap.size
-    ) {
-        throw new ApexMergeError(
-            MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
-            'checkpoint.classMaterial is required for resolved replay verification.'
-        );
+    if (requiresResolutions) {
+        assertCheckpointCarriesResolutionProgress(resolutions, workspacePhase);
     }
+
+    const materialMap = collectCheckpointMaterialMap(checkpoint);
+    const publicationPhaseLabel = String(
+        checkpoint.publicationPhase || body.publicationPhase || ''
+    )
+        .trim()
+        .toUpperCase();
+    const isPostPublicationRecovery =
+        publicationPhaseLabel === 'POST_PUBLICATION' ||
+        Boolean(buildRecoveryPublicationEnvelope(body));
 
     acquireRecoveryScope(scopeKey);
 
@@ -722,7 +1109,8 @@ async function recoverApexMergeSession(body = {}) {
                 refreshToken: body.refreshToken,
                 instanceUrl: body.instanceUrl,
                 orgId: body.orgId,
-                useInputMergePinsForMerge: true
+                useInputMergePinsForMerge: true,
+                respectStoredClassMergeMode: true
             });
         }
 
@@ -742,8 +1130,19 @@ async function recoverApexMergeSession(body = {}) {
         const replayed = getSession(mergeSessionId);
         assertAllowedReplayStatus(replayed, workspacePhase);
 
-        if (requiresMaterialDigest) {
-            assertReconstructedMaterialMatches(replayed, materialMap);
+        if (
+            workspacePhase === CHECKPOINT_WORKSPACE_PHASE.RESOLVED ||
+            workspacePhase === CHECKPOINT_WORKSPACE_PHASE.PARTIALLY_RESOLVED ||
+            materialMap.size > 0 ||
+            isPostPublicationRecovery
+        ) {
+            assertRecoveredMaterialVerification(
+                replayed,
+                materialMap,
+                workspacePhase,
+                classSelection,
+                { isPostPublication: isPostPublicationRecovery }
+            );
         }
 
         const publicationOutcome = await bindPublicationAfterReplay(
@@ -752,12 +1151,6 @@ async function recoverApexMergeSession(body = {}) {
             replayed,
             currentPins
         );
-
-        const publicationPhaseLabel = String(
-            checkpoint.publicationPhase || body.publicationPhase || ''
-        )
-            .trim()
-            .toUpperCase();
 
         if (
             publicationOutcome.publicationContinuation ===
@@ -833,6 +1226,12 @@ module.exports = {
     verifyApexPublicationEvidence,
     assertPinLineageAdmitted,
     assertReconstructedMaterialMatches,
+    assertRecoveredMaterialVerification,
+    assertReconstructedClassReadinessConsistency,
+    assertCheckpointCarriesResolutionProgress,
+    assessRecoveredClassMaterialState,
     buildRecoverySuccessPayload,
-    buildCheckpointFingerprint
+    buildCheckpointFingerprint,
+    normalizeApexClassSelectionsForRecovery,
+    resolveRecoveryClassMergeMode
 };

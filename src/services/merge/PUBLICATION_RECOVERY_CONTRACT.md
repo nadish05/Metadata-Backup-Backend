@@ -136,10 +136,10 @@ Matching SHA or file content **alone** is insufficient without operation identit
 
 `POST /api/merge/apex/sessions/recover` rebuilds a **new** `merge_<uuid>` session by replaying existing **create → preview → resolve** services. It:
 
-- Requires OAuth + `comparisonId` + `deploymentPlanId` + `recoveryGeneration` + immutable `inputMergePins` + checkpoint material digests.
+- Requires OAuth + `comparisonId` + `deploymentPlanId` + `recoveryGeneration` + immutable `inputMergePins` + checkpoint material digests + per-class `mergeMode` (`FULL` / `METHOD`) preserved through replay.
 - Refuses recovery when `lastKnownMergeSessionId` is still present in the process-local store (`RECOVERY_SESSION_ALREADY_ACTIVE`).
 - Never calls publish/revert during automatic recovery.
-- Verifies reconstructed artifact digests against checkpoint `classMaterial`.
+- Verifies reconstructed artifact digests against checkpoint `classMaterial` **per class** after replay: only materially complete units require digests; incomplete METHOD workspaces may omit composed cls material; `POST_PUBLICATION` and fully `RESOLVED` recovery still require complete coverage; partial recovery cannot bind `session.publish` or seal eligibility.
 - Binds `session.publish` **only** after session-less verification succeeds.
 - Adds a single **recovered attestation** row to `publishOperations[]` (`recoveredAttestation: true`) so authorized read + `recoveryVerification` can resolve operation identity without claiming an in-process publish occurred.
 - `publicationIntent.state === UNRESOLVED` does not block reconciliation when `publicationEnvelope` + remote observation conclusively confirm publication.

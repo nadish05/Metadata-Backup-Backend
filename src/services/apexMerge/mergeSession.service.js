@@ -606,11 +606,15 @@ async function previewMergeSession(mergeSessionId, body = {}) {
                 continue;
             }
 
-            const useMethodMode = shouldUseMethodMode(
-                requestMode,
-                trimmedFocus,
-                unit.metadataName
-            );
+            const useMethodMode =
+                body.respectStoredClassMergeMode === true
+                    ? unit.mergeMode === METHOD_MERGE_MODE &&
+                      (!trimmedFocus || trimmedFocus === unit.metadataName)
+                    : shouldUseMethodMode(
+                          requestMode,
+                          trimmedFocus,
+                          unit.metadataName
+                      );
 
             const mergeResult = useMethodMode
                 ? await previewApexClassMethod({
