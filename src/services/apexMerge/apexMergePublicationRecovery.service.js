@@ -245,18 +245,275 @@ function buildApexPublicationRecovery(session, extras = {}) {
     };
 }
 
+function trimPublicationField(value) {
+    const trimmed = String(value ?? '').trim();
+
+    return trimmed || null;
+}
+
+function collectPublicationEvidenceSources(body = {}) {
+    const checkpoint = body.checkpoint || {};
+    const sources = [];
+
+    const push = (label, value) => {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+            sources.push({ label, value });
+        }
+    };
+
+    push('body.publicationEnvelope', body.publicationEnvelope);
+    push('checkpoint.publicationEnvelope', checkpoint.publicationEnvelope);
+    push('body.publicationEvidence', body.publicationEvidence);
+    push('checkpoint.publicationEvidence', checkpoint.publicationEvidence);
+
+    return sources;
+}
+
+function resolveBackendOperationIdFromObject(obj = {}) {
+    const backendOperationId = trimPublicationField(obj.backendOperationId);
+    const publishOperationId = trimPublicationField(obj.publishOperationId);
+
+    if (
+        backendOperationId &&
+        publishOperationId &&
+        backendOperationId !== publishOperationId
+    ) {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+            'Conflicting backendOperationId and publishOperationId in publication evidence.',
+            { backendOperationId, publishOperationId }
+        );
+    }
+
+    return backendOperationId || publishOperationId || null;
+}
+
+function assertConsistentPublicationField(sources, readValue, fieldName) {
+    const observed = [];
+
+    for (const source of sources) {
+        const value = readValue(source.value);
+
+        if (value == null || value === '') {
+            continue;
+        }
+
+        observed.push({ label: source.label, value });
+    }
+
+    if (!observed.length) {
+        return null;
+    }
+
+    const canonical = observed[0].value;
+    const canonicalKey = JSON.stringify(canonical);
+
+    for (let index = 1; index < observed.length; index += 1) {
+        if (JSON.stringify(observed[index].value) !== canonicalKey) {
+            throw new ApexMergeError(
+                MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+                `Conflicting ${fieldName} across publication evidence sources.`,
+                {
+                    field: fieldName,
+                    sources: observed.map((entry) => entry.label)
+                }
+            );
+        }
+    }
+
+    return canonical;
+}
+
+function collectCheckpointClassMaterial(body = {}) {
+    const checkpoint = body.checkpoint || {};
+    const entries = Array.isArray(checkpoint.classMaterial)
+        ? checkpoint.classMaterial
+        : [];
+    const map = new Map();
+
+    for (const entry of entries) {
+        const metadataName = trimPublicationField(entry?.metadataName);
+
+        if (!metadataName) {
+            continue;
+        }
+
+        map.set(metadataName, trimPublicationField(entry.clsSha256));
+    }
+
+    return map;
+}
+
+function readCheckpointClassNames(body = {}) {
+    const checkpoint = body.checkpoint || {};
+    const classes = Array.isArray(checkpoint.classes)
+        ? checkpoint.classes
+        : Array.isArray(body.classes)
+          ? body.classes
+          : [];
+
+    return classes
+        .map((entry) => trimPublicationField(entry?.metadataName))
+        .filter(Boolean);
+}
+
+function normalizePublicationEvidenceForRecovery(body = {}) {
+    const sources = collectPublicationEvidenceSources(body);
+
+    if (!sources.length) {
+        return null;
+    }
+
+    const backendOperationId = assertConsistentPublicationField(
+        sources,
+        resolveBackendOperationIdFromObject,
+        'backendOperationId'
+    );
+    const salesforceIntentId = assertConsistentPublicationField(
+        sources,
+        (obj) => trimPublicationField(obj.salesforceIntentId),
+        'salesforceIntentId'
+    );
+    const publishedCommitSha = assertConsistentPublicationField(
+        sources,
+        (obj) => trimPublicationField(obj.publishedCommitSha),
+        'publishedCommitSha'
+    );
+    const operationAttempt = assertConsistentPublicationField(
+        sources,
+        (obj) =>
+            obj.operationAttempt == null ? null : Number(obj.operationAttempt),
+        'operationAttempt'
+    );
+
+    let metadataNames = assertConsistentPublicationField(
+        sources,
+        (obj) => {
+            const names = Array.isArray(obj.metadataNames)
+                ? obj.metadataNames
+                : Array.isArray(obj.publishedMetadataNames)
+                  ? obj.publishedMetadataNames
+                  : [];
+
+            const normalized = names
+                .map((name) => trimPublicationField(name))
+                .filter(Boolean);
+
+            return normalized.length ? normalized : null;
+        },
+        'metadataNames'
+    );
+
+    let clsSha256ByClass = assertConsistentPublicationField(
+        sources,
+        (obj) =>
+            obj.clsSha256ByClass && typeof obj.clsSha256ByClass === 'object'
+                ? { ...obj.clsSha256ByClass }
+                : null,
+        'clsSha256ByClass'
+    );
+
+    const checkpoint = body.checkpoint || {};
+    const explicitPublicationNames = (
+        Array.isArray(checkpoint.publicationMetadataNames)
+            ? checkpoint.publicationMetadataNames
+            : Array.isArray(checkpoint.publishedMetadataNames)
+              ? checkpoint.publishedMetadataNames
+              : []
+    )
+        .map((name) => trimPublicationField(name))
+        .filter(Boolean);
+
+    if (!metadataNames?.length && explicitPublicationNames.length) {
+        metadataNames = explicitPublicationNames;
+    }
+
+    const classMaterial = collectCheckpointClassMaterial(body);
+    const selectedClassNames = readCheckpointClassNames(body);
+
+    if (!metadataNames?.length) {
+        if (selectedClassNames.length === 1 && classMaterial.has(selectedClassNames[0])) {
+            metadataNames = [selectedClassNames[0]];
+        } else if (selectedClassNames.length > 1) {
+            throw new ApexMergeError(
+                MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+                'Publication scope metadataNames is required when multiple classes are selected.',
+                { field: 'metadataNames' }
+            );
+        }
+    }
+
+    if (!metadataNames?.length) {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+            'Publication evidence requires metadataNames or an unambiguous single-class publication scope.',
+            { field: 'metadataNames' }
+        );
+    }
+
+    if (!clsSha256ByClass) {
+        clsSha256ByClass = {};
+    }
+
+    for (const metadataName of metadataNames) {
+        if (clsSha256ByClass[metadataName]) {
+            continue;
+        }
+
+        const derivedDigest = classMaterial.get(metadataName);
+
+        if (!derivedDigest) {
+            throw new ApexMergeError(
+                MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+                `Publication evidence requires clsSha256ByClass or checkpoint classMaterial for ${metadataName}.`,
+                { metadataName }
+            );
+        }
+
+        clsSha256ByClass[metadataName] = derivedDigest;
+    }
+
+    const inputMergePins =
+        assertConsistentPublicationField(
+            sources,
+            (obj) => obj.inputMergePins || null,
+            'inputMergePins'
+        ) ||
+        body.inputMergePins ||
+        checkpoint.inputMergePins ||
+        null;
+
+    if (!backendOperationId) {
+        throw new ApexMergeError(
+            MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
+            'Publication evidence requires backendOperationId or publishOperationId.',
+            { field: 'backendOperationId' }
+        );
+    }
+
+    return {
+        backendOperationId,
+        salesforceIntentId: salesforceIntentId || null,
+        publishedCommitSha: publishedCommitSha || null,
+        metadataNames,
+        clsSha256ByClass,
+        operationAttempt: operationAttempt || 1,
+        inputMergePins
+    };
+}
+
 function buildVerifiedPublicationOperationFromEnvelope(envelope = {}) {
-    const salesforceIntentId = String(envelope.salesforceIntentId || '').trim();
-    const backendOperationId = String(envelope.backendOperationId || '').trim();
-    const publishedCommitSha = String(envelope.publishedCommitSha || '').trim();
+    const salesforceIntentId = trimPublicationField(envelope.salesforceIntentId);
+    const backendOperationId = trimPublicationField(envelope.backendOperationId);
+    const publishedCommitSha = trimPublicationField(envelope.publishedCommitSha);
     const metadataNames = Array.isArray(envelope.metadataNames)
         ? envelope.metadataNames.map((name) => String(name || '').trim()).filter(Boolean)
         : [];
 
-    if (!salesforceIntentId || !backendOperationId) {
+    if (!backendOperationId) {
         throw new ApexMergeError(
             MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
-            'Publication envelope requires salesforceIntentId and backendOperationId.',
+            'Publication envelope requires backendOperationId.',
             { field: 'publicationEnvelope' }
         );
     }
@@ -294,7 +551,7 @@ function buildVerifiedPublicationOperationFromEnvelope(envelope = {}) {
 
     return {
         backendOperationId,
-        salesforceIntentId,
+        salesforceIntentId: salesforceIntentId || null,
         operationType: 'PUBLISH',
         operationAttempt: Number(envelope.operationAttempt || 1),
         metadataNames,
@@ -426,20 +683,25 @@ async function verifyApexPublicationOperationAgainstRemote(session, operation) {
 }
 
 async function performApexSessionlessPublicationVerification(body = {}) {
-    const envelope = body.publicationEnvelope || body.publicationEvidence;
+    const envelope = normalizePublicationEvidenceForRecovery(body);
 
     if (!envelope || typeof envelope !== 'object') {
         throw new ApexMergeError(
             MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID,
-            'publicationEnvelope is required for session-less verification.'
+            'publicationEnvelope or publicationEvidence is required for session-less verification.'
         );
     }
 
     const operation = buildVerifiedPublicationOperationFromEnvelope(envelope);
     const verification = {
         target: 'PUBLISH',
-        salesforceIntentId: body.salesforceIntentId || envelope.salesforceIntentId,
-        backendOperationId: body.backendOperationId || envelope.backendOperationId,
+        salesforceIntentId:
+            trimPublicationField(body.salesforceIntentId) ||
+            envelope.salesforceIntentId ||
+            null,
+        backendOperationId:
+            trimPublicationField(body.backendOperationId) ||
+            envelope.backendOperationId,
         operationAttempt: body.operationAttempt ?? envelope.operationAttempt
     };
 
@@ -559,6 +821,7 @@ module.exports = {
     appendApexOperation,
     findApexOperation,
     buildApexPublicationRecovery,
+    normalizePublicationEvidenceForRecovery,
     buildVerifiedPublicationOperationFromEnvelope,
     verifyApexPublicationOperationAgainstRemote,
     performApexSessionlessPublicationVerification,

@@ -369,8 +369,8 @@ Optional post-publication fields:
 | Field | Notes |
 |-------|-------|
 | `checkpoint.publicationPhase` | `PRE_PUBLICATION` or `POST_PUBLICATION` |
-| `publicationEnvelope` | Operation identity + `publishedCommitSha` + `clsSha256ByClass` for verified `session.publish` binding |
-| `publicationIntent.state === UNRESOLVED` | Blocks post-publication recovery (empty operation history is not permission to publish) |
+| `publicationEnvelope` / `checkpoint.publicationEvidence` | Normalized to one envelope: `backendOperationId` (or `publishOperationId` alias), `publishedCommitSha`, `metadataNames`, `clsSha256ByClass`; `salesforceIntentId` optional when Git + digest verification succeeds |
+| `publicationIntent.state === UNRESOLVED` | Blocks post-publication recovery without bindable evidence (empty operation history is not permission to publish) |
 
 ### Response `200`
 
@@ -378,7 +378,7 @@ Optional post-publication fields:
 
 ### Session-less publication verify — `POST /apex/publication-evidence/verify`
 
-Read-only Git verification when the original session is gone. Body requires OAuth, repo scope, `inputMergePins`, class file paths, and `publicationEnvelope`. See `PUBLICATION_RECOVERY_CONTRACT.md` for outcome semantics.
+Read-only Git verification when the original session is gone. Body requires OAuth, repo scope, `inputMergePins`, class file paths, and normalized publication evidence (`publicationEnvelope` and/or `publicationEvidence`). See `PUBLICATION_RECOVERY_CONTRACT.md` for outcome semantics.
 
 ### Recovery error codes (additive)
 

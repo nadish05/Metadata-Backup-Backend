@@ -9,8 +9,11 @@ const {
     buildApexPublicationRecovery,
     APEX_RECOVERY_OUTCOME,
     appendApexOperation,
-    generateApexOperationId
+    generateApexOperationId,
+    normalizePublicationEvidenceForRecovery,
+    buildVerifiedPublicationOperationFromEnvelope
 } = require('./apexMergePublicationRecovery.service');
+const { MERGE_ERROR } = require('./apexMerge.errors');
 const {
     clearAllSessions,
     createSessionRecord,
@@ -210,6 +213,109 @@ async function main() {
         await readAuthorizedMergeSession(session.mergeSessionId, authBody());
         const after = getSession(session.mergeSessionId).publishOperations.length;
         assert.strictEqual(before, after);
+    });
+
+    await runTest('36 normalize maps publishOperationId to backendOperationId', () => {
+        const normalized = normalizePublicationEvidenceForRecovery({
+            checkpoint: {
+                classes: [{ metadataName: 'Foo' }],
+                classMaterial: [{ metadataName: 'Foo', clsSha256: 'a'.repeat(64) }],
+                publicationEvidence: {
+                    publishOperationId: 'apex_norm_alias',
+                    publishedCommitSha: 'b'.repeat(40)
+                }
+            }
+        });
+
+        assert.strictEqual(normalized.backendOperationId, 'apex_norm_alias');
+        assert.strictEqual(normalized.salesforceIntentId, null);
+        assert.deepStrictEqual(normalized.metadataNames, ['Foo']);
+    });
+
+    await runTest('37 normalize rejects conflicting operation identities', () => {
+        try {
+            normalizePublicationEvidenceForRecovery({
+                publicationEvidence: {
+                    publishOperationId: 'apex_a',
+                    backendOperationId: 'apex_b',
+                    publishedCommitSha: 'c'.repeat(40),
+                    metadataNames: ['Foo'],
+                    clsSha256ByClass: { Foo: 'a'.repeat(64) }
+                }
+            });
+            assert.fail('expected conflict');
+        } catch (error) {
+            assert.strictEqual(error.code, MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID);
+        }
+    });
+
+    await runTest('38 normalize rejects contradictory publicationEvidence slices', () => {
+        try {
+            normalizePublicationEvidenceForRecovery({
+                publicationEnvelope: {
+                    backendOperationId: 'apex_same',
+                    publishedCommitSha: 'd'.repeat(40),
+                    metadataNames: ['Foo'],
+                    clsSha256ByClass: { Foo: 'a'.repeat(64) }
+                },
+                checkpoint: {
+                    publicationEvidence: {
+                        publishOperationId: 'apex_same',
+                        publishedCommitSha: 'e'.repeat(40),
+                        metadataNames: ['Foo'],
+                        clsSha256ByClass: { Foo: 'a'.repeat(64) }
+                    }
+                }
+            });
+            assert.fail('expected contradictory publishedCommitSha rejection');
+        } catch (error) {
+            assert.strictEqual(error.code, MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID);
+        }
+    });
+
+    await runTest('39 normalize requires backend operation identity', () => {
+        try {
+            normalizePublicationEvidenceForRecovery({
+                checkpoint: {
+                    publicationEvidence: {
+                        publishedCommitSha: 'd'.repeat(40),
+                        metadataNames: ['Foo'],
+                        clsSha256ByClass: { Foo: 'a'.repeat(64) }
+                    }
+                }
+            });
+            assert.fail('expected missing backendOperationId');
+        } catch (error) {
+            assert.strictEqual(error.code, MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID);
+        }
+    });
+
+    await runTest('40 normalize prefers explicit digests over checkpoint classMaterial', () => {
+        const normalized = normalizePublicationEvidenceForRecovery({
+            checkpoint: {
+                classes: [{ metadataName: 'Foo' }],
+                classMaterial: [{ metadataName: 'Foo', clsSha256: 'b'.repeat(64) }],
+                publicationEvidence: {
+                    publishOperationId: 'apex_explicit_digest',
+                    publishedCommitSha: 'c'.repeat(40),
+                    metadataNames: ['Foo'],
+                    clsSha256ByClass: { Foo: 'a'.repeat(64) }
+                }
+            }
+        });
+
+        assert.strictEqual(normalized.clsSha256ByClass.Foo, 'a'.repeat(64));
+    });
+
+    await runTest('41 intent-less verified operation builds null salesforceIntentId', () => {
+        const operation = buildVerifiedPublicationOperationFromEnvelope({
+            backendOperationId: 'apex_no_intent_op',
+            publishedCommitSha: 'c'.repeat(40),
+            metadataNames: ['Foo'],
+            clsSha256ByClass: { Foo: 'a'.repeat(64) }
+        });
+
+        assert.strictEqual(operation.salesforceIntentId, null);
     });
 
     await runTest('35 in-progress verification avoids remote git observation', async () => {

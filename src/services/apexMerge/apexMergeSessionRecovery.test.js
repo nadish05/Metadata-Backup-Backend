@@ -2382,6 +2382,426 @@ async function runPartialMethodRecoveryRegressionTests({
         }
     });
 
+    async function publishMethodClassToOriginSource(methodFixture, material, commitMessage) {
+        const git = async (command) => {
+            await execAsync(`cd ${JSON.stringify(methodFixture.clonePath)} && ${command}`);
+        };
+
+        await git('git checkout source');
+        await writeFile(
+            path.join(methodFixture.clonePath, METHOD_UAT_PATH),
+            material.clsContent,
+            'utf8'
+        );
+        await git('git add .');
+        await git(`git commit -m ${JSON.stringify(commitMessage)}`);
+        await git('git push origin source');
+
+        return (
+            await execAsync(
+                `cd ${JSON.stringify(methodFixture.clonePath)} && git rev-parse origin/source`
+            )
+        ).stdout.trim();
+    }
+
+    function sfHistoricalPublicationEvidenceCheckpoint(publishOperationId, publishedCommitSha) {
+        return {
+            captureReason: 'GIT_PUBLICATION_CONFIRMED',
+            compositionReady: true,
+            publicationEvidence: {
+                operationAttempt: 1,
+                publishOperationId,
+                publishedCommitSha,
+                publishState: 'PUBLISHED',
+                historicalOnly: true
+            }
+        };
+    }
+
+    await runTest('H1 — historical publicationEvidence without salesforceIntentId recovers METHOD publication', async () => {
+        clearAllSessions();
+        clearRecoveryCoordinationForTests();
+        activateUatFixture();
+        const publishCallsBefore = pushCounter.count;
+        const publishOperationId = 'apex_pub_historical_no_intent';
+        const restoreDrift = installDrift();
+
+        try {
+            const publishedCommitSha = await publishMethodClassToOriginSource(
+                methodFixture,
+                material,
+                'salesforce historical METHOD publication'
+            );
+
+            const body = methodCheckpointBody(methodFixture, {
+                recoveryGeneration: 'h1',
+                publicationPhase: 'POST_PUBLICATION',
+                classMaterial: [
+                    {
+                        metadataName: METHOD_UAT_CLASS,
+                        clsSha256: material.clsSha256
+                    }
+                ],
+                checkpoint: {
+                    ...sfHistoricalPublicationEvidenceCheckpoint(
+                        publishOperationId,
+                        publishedCommitSha
+                    ),
+                    resolutions: methodResolvedResolutions(false)
+                }
+            });
+            assert.strictEqual(body.publicationEnvelope, undefined);
+            assert.strictEqual(body.salesforceIntentId, undefined);
+
+            await assertMethodRecoveryRequestMatchesFixture(methodFixture, body, {
+                expectSourceHeadSha: publishedCommitSha
+            });
+            const result = await recoverApexMergeSession(body);
+            assert.strictEqual(result.publicationBinding, 'VERIFIED_ATTESTATION');
+            const session = getSession(result.mergeSessionId);
+            assert.strictEqual(session.publish.publishState, 'PUBLISHED');
+            assert.strictEqual(session.publish.publishedCommitSha, publishedCommitSha);
+            assert.strictEqual(session.publish.salesforceIntentId, null);
+            assert.strictEqual(session.publish.backendOperationId, publishOperationId);
+            assert.deepStrictEqual(session.salesforceIntentIndex, {});
+            assert.strictEqual(session.publishOperations.length, 1);
+            assert.strictEqual(session.publishOperations[0].salesforceIntentId, null);
+            assert.strictEqual(session.publishOperations[0].backendOperationId, publishOperationId);
+            assert.strictEqual(pushCounter.count, publishCallsBefore);
+        } finally {
+            restoreDrift();
+            await restorePublishedSourceToInputHead({
+                clonePath: methodFixture.clonePath,
+                sourceHeadSha: methodFixture.sourceHeadSha
+            });
+        }
+    });
+
+    await runTest('H2 — publishOperationId aliases backendOperationId during normalization', async () => {
+        const { normalizePublicationEvidenceForRecovery } = require('./apexMergePublicationRecovery.service');
+        const normalized = normalizePublicationEvidenceForRecovery({
+            checkpoint: {
+                classes: [{ metadataName: 'Foo' }],
+                classMaterial: [{ metadataName: 'Foo', clsSha256: 'a'.repeat(64) }],
+                publicationEvidence: {
+                    publishOperationId: 'apex_alias_op',
+                    publishedCommitSha: 'b'.repeat(40),
+                    metadataNames: ['Foo'],
+                    clsSha256ByClass: { Foo: 'a'.repeat(64) }
+                }
+            }
+        });
+
+        assert.strictEqual(normalized.backendOperationId, 'apex_alias_op');
+        assert.strictEqual(normalized.salesforceIntentId, null);
+    });
+
+    await runTest('H3 — conflicting publishOperationId and backendOperationId is rejected', async () => {
+        const { normalizePublicationEvidenceForRecovery } = require('./apexMergePublicationRecovery.service');
+
+        try {
+            normalizePublicationEvidenceForRecovery({
+                checkpoint: {
+                    publicationEvidence: {
+                        publishOperationId: 'apex_op_a',
+                        backendOperationId: 'apex_op_b',
+                        publishedCommitSha: 'b'.repeat(40),
+                        metadataNames: ['Foo'],
+                        clsSha256ByClass: { Foo: 'a'.repeat(64) }
+                    }
+                }
+            });
+            assert.fail('expected RECOVERY_CHECKPOINT_INVALID');
+        } catch (error) {
+            assert.strictEqual(error.code, MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID);
+        }
+    });
+
+    await runTest('H4 — missing backend operation identity is rejected', async () => {
+        clearAllSessions();
+        clearRecoveryCoordinationForTests();
+        activateUatFixture();
+        const restoreDrift = installDrift();
+
+        try {
+            const body = methodCheckpointBody(methodFixture, {
+                recoveryGeneration: 'h4',
+                publicationPhase: 'POST_PUBLICATION',
+                classMaterial: [
+                    {
+                        metadataName: METHOD_UAT_CLASS,
+                        clsSha256: material.clsSha256
+                    }
+                ],
+                checkpoint: {
+                    captureReason: 'GIT_PUBLICATION_CONFIRMED',
+                    publicationEvidence: {
+                        publishedCommitSha: 'c'.repeat(40),
+                        publishState: 'PUBLISHED',
+                        historicalOnly: true
+                    },
+                    resolutions: methodResolvedResolutions(false)
+                }
+            });
+            await recoverApexMergeSession(body);
+            assert.fail('expected RECOVERY_CHECKPOINT_INVALID');
+        } catch (error) {
+            assert.strictEqual(error.code, MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID);
+        } finally {
+            restoreDrift();
+        }
+    });
+
+    await runTest('H5 — wrong publishedCommitSha rejects post-publication recovery at pin lineage', async () => {
+        clearAllSessions();
+        clearRecoveryCoordinationForTests();
+        activateUatFixture();
+        const restoreDrift = installDrift();
+        const wrongPublishedCommitSha = 'd'.repeat(40);
+        let observedSourceHeadSha = null;
+
+        try {
+            observedSourceHeadSha = await publishMethodClassToOriginSource(
+                methodFixture,
+                material,
+                'historical wrong sha check'
+            );
+
+            const body = methodCheckpointBody(methodFixture, {
+                recoveryGeneration: 'h5',
+                publicationPhase: 'POST_PUBLICATION',
+                classMaterial: [
+                    {
+                        metadataName: METHOD_UAT_CLASS,
+                        clsSha256: material.clsSha256
+                    }
+                ],
+                checkpoint: {
+                    ...sfHistoricalPublicationEvidenceCheckpoint(
+                        'apex_pub_wrong_sha',
+                        wrongPublishedCommitSha
+                    ),
+                    resolutions: methodResolvedResolutions(false)
+                }
+            });
+            await assertMethodRecoveryRequestMatchesFixture(methodFixture, body, {
+                expectSourceHeadSha: observedSourceHeadSha
+            });
+            await recoverApexMergeSession(body);
+            assert.fail('expected RECOVERY_PIN_LINEAGE_MISMATCH');
+        } catch (error) {
+            assert.strictEqual(error.code, MERGE_ERROR.RECOVERY_PIN_LINEAGE_MISMATCH);
+            assert.strictEqual(error.details?.publishedCommitSha, wrongPublishedCommitSha);
+            assert.strictEqual(error.details?.observedSource, observedSourceHeadSha);
+        } finally {
+            restoreDrift();
+            await restorePublishedSourceToInputHead({
+                clonePath: methodFixture.clonePath,
+                sourceHeadSha: methodFixture.sourceHeadSha
+            });
+        }
+    });
+
+    await runTest('H6 — backendOperationId-only authorized read verifies intent-less publication', async () => {
+        clearAllSessions();
+        clearRecoveryCoordinationForTests();
+        activateUatFixture();
+        const publishOperationId = 'apex_pub_read_no_intent';
+        const restoreDrift = installDrift();
+
+        try {
+            const publishedCommitSha = await publishMethodClassToOriginSource(
+                methodFixture,
+                material,
+                'intent-less read verify publish'
+            );
+
+            const body = methodCheckpointBody(methodFixture, {
+                recoveryGeneration: 'h6',
+                publicationPhase: 'POST_PUBLICATION',
+                classMaterial: [
+                    {
+                        metadataName: METHOD_UAT_CLASS,
+                        clsSha256: material.clsSha256
+                    }
+                ],
+                checkpoint: {
+                    ...sfHistoricalPublicationEvidenceCheckpoint(
+                        publishOperationId,
+                        publishedCommitSha
+                    ),
+                    resolutions: methodResolvedResolutions(false)
+                }
+            });
+            await assertMethodRecoveryRequestMatchesFixture(methodFixture, body, {
+                expectSourceHeadSha: publishedCommitSha
+            });
+            const recovered = await recoverApexMergeSession(body);
+
+            const read = await readAuthorizedMergeSession(recovered.mergeSessionId, {
+                ...authBody(),
+                recoveryVerification: {
+                    requested: true,
+                    target: 'PUBLISH',
+                    backendOperationId: publishOperationId
+                }
+            });
+            assert.strictEqual(
+                read.recoveryVerificationResult.outcomeClassification,
+                APEX_RECOVERY_OUTCOME.CONFIRMED_PUBLICATION
+            );
+        } finally {
+            restoreDrift();
+            await restorePublishedSourceToInputHead({
+                clonePath: methodFixture.clonePath,
+                sourceHeadSha: methodFixture.sourceHeadSha
+            });
+        }
+    });
+
+    await runTest('H7 — historical recovery does not create another Git publication commit', async () => {
+        assert.strictEqual(pushCounter.count, 0);
+    });
+
+    await runTest('21 — publishMergeSession accepts absent salesforceIntentId', async () => {
+        clearAllSessions();
+        clearRecoveryCoordinationForTests();
+        activateUatFixture();
+        const restoreDrift = installDrift();
+        const sourceHeadBefore = (
+            await execAsync(
+                `cd ${JSON.stringify(methodFixture.clonePath)} && git rev-parse origin/source`
+            )
+        ).stdout.trim();
+
+        try {
+            const session = createSessionRecord({
+                comparisonId: 'cmp-pub-no-intent',
+                deploymentPlanId: 'plan-pub-no-intent',
+                ownerVerifiedOrgId: '00DORG',
+                repoUrl: methodFixture.repoUrl,
+                sourceBranch: 'source',
+                destinationBranch: 'destination',
+                gitPins: {
+                    sourceHeadSha: methodFixture.sourceHeadSha,
+                    destinationHeadSha: methodFixture.destinationHeadSha,
+                    recordedAt: new Date().toISOString()
+                },
+                inputMergePins: {
+                    sourceHeadSha: methodFixture.sourceHeadSha,
+                    destinationHeadSha: methodFixture.destinationHeadSha
+                },
+                classes: [
+                    {
+                        metadataName: METHOD_UAT_CLASS,
+                        filePath: METHOD_UAT_PATH,
+                        mergeMode: METHOD_MERGE_MODE,
+                        mergeBaseSha: null,
+                        conflictState: 'PENDING',
+                        artifacts: {
+                            cls: { content: null, conflict: false },
+                            metaXml: { content: null, conflict: false }
+                        }
+                    }
+                ]
+            });
+
+            await previewMergeSession(session.mergeSessionId, {
+                ...authBody({
+                    comparisonId: 'cmp-pub-no-intent',
+                    deploymentPlanId: 'plan-pub-no-intent'
+                }),
+                useInputMergePinsForMerge: true,
+                respectStoredClassMergeMode: true
+            });
+            await resolveMergeSession(session.mergeSessionId, {
+                comparisonId: 'cmp-pub-no-intent',
+                deploymentPlanId: 'plan-pub-no-intent',
+                resolutions: methodResolvedResolutions(false)
+            });
+
+            const publishResult = await publishMergeSession(session.mergeSessionId, {
+                comparisonId: 'cmp-pub-no-intent',
+                deploymentPlanId: 'plan-pub-no-intent',
+                refreshToken: 'rt',
+                instanceUrl: 'https://example.my.salesforce.com',
+                orgId: '00DORG',
+                metadataNames: [METHOD_UAT_CLASS]
+            });
+
+            assert.ok(publishResult.publishOperationId);
+            assert.ok(!publishResult.salesforceIntentId);
+
+            const live = getSession(session.mergeSessionId);
+            assert.deepStrictEqual(live.salesforceIntentIndex || {}, {});
+            assert.strictEqual(live.publishOperations?.length, 1);
+            assert.strictEqual(live.publishOperations[0].backendOperationId, publishResult.publishOperationId);
+            assert.ok(!live.publishOperations[0].salesforceIntentId);
+            assert.strictEqual(live.publish.publishState, 'PUBLISHED');
+            assert.ok(publishResult.publishedCommitSha);
+            assert.strictEqual(live.publish.publishedCommitSha, publishResult.publishedCommitSha);
+            assert.notStrictEqual(
+                publishResult.publishedCommitSha,
+                methodFixture.sourceHeadSha,
+                'publish must advance origin/source beyond input merge pins'
+            );
+
+            const sourceHeadAfter = (
+                await execAsync(
+                    `cd ${JSON.stringify(methodFixture.clonePath)} && git rev-parse origin/source`
+                )
+            ).stdout.trim();
+            assert.notStrictEqual(sourceHeadAfter, sourceHeadBefore);
+            assert.strictEqual(sourceHeadAfter, publishResult.publishedCommitSha);
+
+            const verifyResponse = await verifyApexPublicationEvidence(
+                authBody({
+                    comparisonId: 'cmp-pub-no-intent',
+                    deploymentPlanId: 'plan-pub-no-intent',
+                    repoUrl: methodFixture.repoUrl,
+                    sourceBranch: 'source',
+                    destinationBranch: 'destination',
+                    inputMergePins: {
+                        sourceHeadSha: methodFixture.sourceHeadSha,
+                        destinationHeadSha: methodFixture.destinationHeadSha
+                    },
+                    classes: [
+                        {
+                            metadataName: METHOD_UAT_CLASS,
+                            filePath: METHOD_UAT_PATH
+                        }
+                    ],
+                    checkpoint: {
+                        classMaterial: [
+                            {
+                                metadataName: METHOD_UAT_CLASS,
+                                clsSha256: material.clsSha256
+                            }
+                        ],
+                        publicationEvidence: {
+                            operationAttempt: 1,
+                            publishOperationId: publishResult.publishOperationId,
+                            publishedCommitSha: publishResult.publishedCommitSha,
+                            publishState: 'PUBLISHED',
+                            historicalOnly: false
+                        }
+                    }
+                })
+            );
+
+            assert.strictEqual(
+                verifyResponse.recoveryVerificationResult.outcomeClassification,
+                APEX_RECOVERY_OUTCOME.CONFIRMED_PUBLICATION
+            );
+        } finally {
+            restoreDrift();
+            await restorePublishedSourceToInputHead({
+                clonePath: methodFixture.clonePath,
+                sourceHeadSha: methodFixture.sourceHeadSha
+            });
+        }
+    });
+
     await runTest('P13 — compositionReady without composed METHOD cls fails material verification', async () => {
         const inconsistentSession = {
             classes: [
@@ -2643,6 +3063,118 @@ async function main() {
             );
 
             await restorePublishedSourceToInputHead(fixture);
+        });
+
+        await runTest('3a — session-less verify accepts publicationEvidence without salesforceIntentId', async () => {
+            const git = async (command) => {
+                await execAsync(`cd ${JSON.stringify(fixture.clonePath)} && ${command}`);
+            };
+
+            await git('git checkout source');
+            await writeFile(
+                path.join(fixture.clonePath, fixture.clsPath),
+                material.clsContent,
+                'utf8'
+            );
+            await git('git add .');
+            await git('git commit -m "intent-less sessionless verify"');
+            await git('git push origin source');
+            const publishedCommitSha = (
+                await execAsync(
+                    `cd ${JSON.stringify(fixture.clonePath)} && git rev-parse origin/source`
+                )
+            ).stdout.trim();
+
+            const response = await verifyApexPublicationEvidence(
+                authBody({
+                    repoUrl: fixture.repoUrl,
+                    sourceBranch: 'source',
+                    destinationBranch: 'destination',
+                    inputMergePins: {
+                        sourceHeadSha: fixture.sourceHeadSha,
+                        destinationHeadSha: fixture.destinationHeadSha
+                    },
+                    classes: [{ metadataName: 'Recover', filePath: fixture.clsPath }],
+                    checkpoint: {
+                        classMaterial: [
+                            {
+                                metadataName: 'Recover',
+                                clsSha256: material.clsSha256
+                            }
+                        ],
+                        publicationEvidence: {
+                            operationAttempt: 1,
+                            publishOperationId: 'apex_pub_sessionless_no_intent',
+                            publishedCommitSha,
+                            publishState: 'PUBLISHED',
+                            historicalOnly: true
+                        }
+                    }
+                })
+            );
+
+            assert.strictEqual(
+                response.recoveryVerificationResult.outcomeClassification,
+                APEX_RECOVERY_OUTCOME.CONFIRMED_PUBLICATION
+            );
+
+            await restorePublishedSourceToInputHead(fixture);
+        });
+
+        await runTest('3b — conflicting operation identities on verify are rejected', async () => {
+            try {
+                await verifyApexPublicationEvidence(
+                    authBody({
+                        repoUrl: fixture.repoUrl,
+                        sourceBranch: 'source',
+                        destinationBranch: 'destination',
+                        inputMergePins: {
+                            sourceHeadSha: fixture.sourceHeadSha,
+                            destinationHeadSha: fixture.destinationHeadSha
+                        },
+                        classes: [{ metadataName: 'Recover', filePath: fixture.clsPath }],
+                        checkpoint: {
+                            publicationEvidence: {
+                                publishOperationId: 'apex_op_one',
+                                backendOperationId: 'apex_op_two',
+                                publishedCommitSha: 'a'.repeat(40),
+                                metadataNames: ['Recover'],
+                                clsSha256ByClass: { Recover: material.clsSha256 }
+                            }
+                        }
+                    })
+                );
+                assert.fail('expected RECOVERY_CHECKPOINT_INVALID');
+            } catch (error) {
+                assert.strictEqual(error.code, MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID);
+            }
+        });
+
+        await runTest('3c — session-less verify rejects missing backend operation identity', async () => {
+            try {
+                await verifyApexPublicationEvidence(
+                    authBody({
+                        repoUrl: fixture.repoUrl,
+                        sourceBranch: 'source',
+                        destinationBranch: 'destination',
+                        inputMergePins: {
+                            sourceHeadSha: fixture.sourceHeadSha,
+                            destinationHeadSha: fixture.destinationHeadSha
+                        },
+                        classes: [{ metadataName: 'Recover', filePath: fixture.clsPath }],
+                        checkpoint: {
+                            publicationEvidence: {
+                                publishedCommitSha: 'a'.repeat(40),
+                                metadataNames: ['Recover'],
+                                clsSha256ByClass: { Recover: material.clsSha256 }
+                            }
+                        }
+                    })
+                );
+                assert.fail('expected RECOVERY_CHECKPOINT_INVALID');
+            } catch (error) {
+                assert.strictEqual(error.code, MERGE_ERROR.RECOVERY_CHECKPOINT_INVALID);
+            }
         });
 
         await runTest('4 — unresolved publication intent remains uncertain', async () => {
@@ -3300,6 +3832,14 @@ async function main() {
                 }
 
                 for (const partialLabel of [
+                    'H1',
+                    'H2',
+                    'H3',
+                    'H4',
+                    'H5',
+                    'H6',
+                    'H7',
+                    '21',
                     'P1',
                     'P2',
                     'P3',

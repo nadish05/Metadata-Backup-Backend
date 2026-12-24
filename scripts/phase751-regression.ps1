@@ -1,4 +1,4 @@
-﻿# Phase 7.5.1 — Full backend regression (40 suites, 616 registered tests: + Phase 4A METHOD/partial recovery)
+﻿# Phase 7.5.1 — Full backend regression (40 suites, 627 registered tests: + Phase 4A publication evidence alignment)
 # Expected counts match runTest/await runTest registrations per file (reconciled Phase 7.5.1.2).
 # Group totals: A=242, B=100, C=209, D=22, E=43.
 # Usage: cd backend; powershell -ExecutionPolicy Bypass -File scripts/phase751-regression.ps1
@@ -15,7 +15,7 @@ $suiteDefs = @(
     @{ Group = 'A'; Path = 'src/services/apexMerge/apexMergePublish.test.js'; Expected = 19 }
     @{ Group = 'A'; Path = 'src/services/apexMerge/apexMergeRevertPublish.test.js'; Expected = 26 }
     @{ Group = 'A'; Path = 'src/services/apexMerge/apexMergeCreateInputPins.test.js'; Expected = 2 }
-    @{ Group = 'A'; Path = 'src/services/apexMerge/apexMergeSessionRecovery.test.js'; Expected = 52 }
+    @{ Group = 'A'; Path = 'src/services/apexMerge/apexMergeSessionRecovery.test.js'; Expected = 63 }
     @{ Group = 'A'; Path = 'src/services/deploymentSnapshot/destinationMemberArtifact.service.test.js'; Expected = 3 }
     @{ Group = 'A'; Path = 'src/services/deploymentSnapshot/expectedAfterArtifact.service.test.js'; Expected = 11 }
     @{ Group = 'A'; Path = 'src/services/deploymentSnapshot/restoreWorkspace.service.test.js'; Expected = 5 }

@@ -42,6 +42,7 @@ const {
     APEX_RECOVERY_OUTCOME,
     performApexSessionlessPublicationVerification,
     buildVerifiedPublicationOperationFromEnvelope,
+    normalizePublicationEvidenceForRecovery,
     appendApexOperation
 } = require('./apexMergePublicationRecovery.service');
 const { PUBLISH_STATE } = require('./apexMergePublish.service');
@@ -746,11 +747,7 @@ function buildRecoveryPublicationIntent(body = {}) {
 }
 
 function buildRecoveryPublicationEnvelope(body = {}) {
-    return (
-        body.publicationEnvelope ||
-        body.checkpoint?.publicationEnvelope ||
-        null
-    );
+    return normalizePublicationEvidenceForRecovery(body);
 }
 
 function applyVerifiedPublicationAttestation(mergeSessionId, envelope, verificationResult) {
@@ -777,9 +774,12 @@ function applyVerifiedPublicationAttestation(mergeSessionId, envelope, verificat
     });
 
     const index = {
-        ...(getSession(mergeSessionId)?.salesforceIntentIndex || {}),
-        [operation.salesforceIntentId]: operation.backendOperationId
+        ...(getSession(mergeSessionId)?.salesforceIntentIndex || {})
     };
+
+    if (operation.salesforceIntentId) {
+        index[operation.salesforceIntentId] = operation.backendOperationId;
+    }
 
     const existing = getSession(mergeSessionId);
     const attestationOperation = {
@@ -815,7 +815,10 @@ async function bindPublicationAfterReplay(mergeSessionId, body, session, current
         .toUpperCase();
 
     const isPostPublication =
-        phase === 'POST_PUBLICATION' || Boolean(envelope) || intent?.state === 'UNRESOLVED';
+        phase === 'POST_PUBLICATION' ||
+        Boolean(envelope) ||
+        Boolean(body.publicationEvidence || body.checkpoint?.publicationEvidence) ||
+        intent?.state === 'UNRESOLVED';
 
     if (!isPostPublication) {
         return {
@@ -840,13 +843,12 @@ async function bindPublicationAfterReplay(mergeSessionId, body, session, current
     if (!envelope) {
         throw new ApexMergeError(
             MERGE_ERROR.RECOVERY_PUBLICATION_UNCERTAIN,
-            'Post-publication recovery requires publicationEnvelope for verified binding.'
+            'Post-publication recovery requires publicationEnvelope or publicationEvidence for verified binding.'
         );
     }
 
     const verification = await performApexSessionlessPublicationVerification({
         ...body,
-        publicationEnvelope: envelope,
         repoUrl: session.repoUrl,
         sourceBranch: session.sourceBranch,
         destinationBranch: session.destinationBranch,

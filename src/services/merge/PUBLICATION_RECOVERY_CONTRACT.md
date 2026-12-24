@@ -122,7 +122,20 @@ On missing/expired session, **authorized POST read** still returns HTTP `404` / 
 
 ### Session-less publication verification (Apex)
 
-`POST /api/merge/apex/publication-evidence/verify` performs **read-only** Git observation using a Salesforce-supplied **publication envelope** (`salesforceIntentId`, `backendOperationId`, `publishedCommitSha`, `clsSha256ByClass`, `metadataNames`, admitted `inputMergePins`) plus OAuth ownership proof. A missing merge session must **never** be treated as proof of non-publication.
+`POST /api/merge/apex/publication-evidence/verify` performs **read-only** Git observation using Salesforce-supplied **publication evidence** plus OAuth ownership proof. The backend accepts `publicationEnvelope` and/or `publicationEvidence` (including checkpoint-nested shapes) and normalizes them to one canonical envelope before verification.
+
+**Normalization (recovery + session-less verify)**
+
+| Rule | Behavior |
+|------|----------|
+| Operation identity | `backendOperationId` required; `publishOperationId` is an alias for the same field |
+| Conflicting IDs | If both identifiers are present and differ → reject |
+| Contradictory sources | If multiple evidence slices disagree on the same field → reject (no silent pick) |
+| `salesforceIntentId` | Optional for **confirmed** publication when all other checks pass; never fabricated |
+| `metadataNames` / digests | Explicit envelope fields win; otherwise derive from checkpoint `classMaterial` only when publication scope is unambiguous (e.g. single selected class) |
+| `inputMergePins` | Explicit evidence wins; otherwise checkpoint/body pins — never current branch heads |
+
+A missing merge session must **never** be treated as proof of non-publication.
 
 | Outcome | Meaning |
 |---------|---------|
@@ -142,8 +155,9 @@ Matching SHA or file content **alone** is insufficient without operation identit
 - Verifies reconstructed artifact digests against checkpoint `classMaterial` **per class** after replay: only materially complete units require digests; incomplete METHOD workspaces may omit composed cls material; `POST_PUBLICATION` and fully `RESOLVED` recovery still require complete coverage; partial recovery cannot bind `session.publish` or seal eligibility.
 - Binds `session.publish` **only** after session-less verification succeeds.
 - Adds a single **recovered attestation** row to `publishOperations[]` (`recoveredAttestation: true`) so authorized read + `recoveryVerification` can resolve operation identity without claiming an in-process publish occurred.
-- `publicationIntent.state === UNRESOLVED` does not block reconciliation when `publicationEnvelope` + remote observation conclusively confirm publication.
-- Blocks post-publication recovery when publication intent remains `UNRESOLVED`.
+- `publicationIntent.state === UNRESOLVED` does not block **session-less** reconciliation when normalized publication evidence + remote observation conclusively confirm publication.
+- Blocks post-publication **replacement-session recovery** when publication intent remains `UNRESOLVED` and no bindable publication evidence envelope is present.
+- Recovered attestation does not add `salesforceIntentIndex` entries when `salesforceIntentId` is absent.
 - Uses a process-local recovery scope key `APEX|comparison|plan|generation` for idempotency (single Node process only).
 
 Historical Salesforce checkpoint hints are **not** authoritative. Verified operational evidence is OAuth scope, Git pin lineage rules, replayed merge services, digest checks, and read-only publication verification.
